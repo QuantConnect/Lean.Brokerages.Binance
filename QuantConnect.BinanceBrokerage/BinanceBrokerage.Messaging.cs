@@ -325,6 +325,11 @@ namespace QuantConnect.Brokerages.Binance
                 return;
             }
 
+            if (_apiClientLazy?.IsValueCreated == true && !ApiClient.IsOrderInAccountScope(execution.Symbol, execution.OrderId))
+            {
+                return;
+            }
+
             var openOrder = execution.MapExecutionToOpenOrder();
             if (!TryCreateLeanOrder(openOrder, out var order))
             {

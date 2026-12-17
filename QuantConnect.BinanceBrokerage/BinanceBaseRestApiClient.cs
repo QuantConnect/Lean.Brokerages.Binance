@@ -25,6 +25,7 @@ using QuantConnect.Util;
 using RestSharp;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Net;
@@ -77,6 +78,11 @@ namespace QuantConnect.Brokerages.Binance
         /// The user data stream endpoint
         /// </summary>
         protected virtual string UserDataStreamEndpoint => $"{WsPrefix}/userDataStream";
+
+        /// <summary>
+        /// Indicates whether PUT/DELETE user data stream session requests include the listen key in the form body.
+        /// </summary>
+        private protected virtual bool IncludeListenKeyInSessionRequests => true;
 
         /// <summary>
         /// Ticker Price Change Statistics Endpoint
@@ -676,19 +682,18 @@ namespace QuantConnect.Brokerages.Binance
         /// <returns></returns>
         public virtual bool SessionKeepAlive()
         {
-            if (string.IsNullOrEmpty(SessionId))
+            string sessionId;
+            lock (_listenKeyLocker)
+            {
+                sessionId = SessionId;
+            }
+
+            if (string.IsNullOrEmpty(sessionId))
             {
                 throw new Exception("BinanceBrokerage:UserStream. listenKey wasn't allocated or has been refused.");
             }
 
-            var ping = new RestRequest(UserDataStreamEndpoint, Method.PUT);
-            ping.AddHeader(KeyHeader, ApiKey);
-            ping.AddParameter(
-                "application/x-www-form-urlencoded",
-                Encoding.UTF8.GetBytes($"listenKey={SessionId}"),
-                ParameterType.RequestBody
-            );
-
+            var ping = CreateSessionRequest(Method.PUT, sessionId);
             var pong = ExecuteRestRequest(ping);
             return pong.StatusCode == HttpStatusCode.OK;
         }
@@ -698,21 +703,47 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public virtual void StopSession()
         {
-            if (!string.IsNullOrEmpty(SessionId))
+            string sessionId;
+            lock (_listenKeyLocker)
             {
-                var request = new RestRequest(UserDataStreamEndpoint, Method.DELETE);
-                request.AddHeader(KeyHeader, ApiKey);
-                request.AddParameter(
-                    "application/x-www-form-urlencoded",
-                    Encoding.UTF8.GetBytes($"listenKey={SessionId}"),
-                    ParameterType.RequestBody
-                );
+                sessionId = SessionId;
+            }
+
+            if (!string.IsNullOrEmpty(sessionId))
+            {
+                var request = CreateSessionRequest(Method.DELETE, sessionId);
                 if (ExecuteRestRequest(request).StatusCode == HttpStatusCode.OK)
                 {
-                    SessionId = null;
+                    lock (_listenKeyLocker)
+                    {
+                        if (SessionId == sessionId)
+                        {
+                            SessionId = null;
+                        }
+                    }
                 }
             }
         }
+
+        private RestRequest CreateSessionRequest(Method method, string sessionId)
+        {
+            var request = new RestRequest(UserDataStreamEndpoint, method);
+            request.AddHeader(KeyHeader, ApiKey);
+            if (IncludeListenKeyInSessionRequests)
+            {
+                request.AddParameter(
+                    "application/x-www-form-urlencoded",
+                    Encoding.UTF8.GetBytes($"listenKey={sessionId}"),
+                    ParameterType.RequestBody
+                );
+            }
+            return request;
+        }
+
+        /// <summary>
+        /// Verifies whether an untracked external order belongs to this REST client's account scope.
+        /// </summary>
+        internal virtual bool IsOrderInAccountScope(string symbol, string orderId) => true;
 
         /// <summary>
         /// Provides the current tickers price
@@ -746,18 +777,18 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             var content = JObject.Parse(response.Content);
-            lock (_listenKeyLocker)
-            {
-                // BinanceCrossMargin use 'token' instead of 'listenKey' for the session id
-                SessionId = content.Value<string>("listenKey") ?? content.Value<string>("token");
-            }
-
-            if (string.IsNullOrEmpty(SessionId))
+            var listenKey = content.Value<string>("listenKey");
+            if (string.IsNullOrEmpty(listenKey))
             {
                 throw new Exception($"BinanceBrokerage.StartSession: listenKey wasn't allocated or has been refused. Response content: {response.Content}");
             }
 
-            return SessionId;
+            lock (_listenKeyLocker)
+            {
+                SessionId = listenKey;
+            }
+
+            return listenKey;
         }
 
         /// <summary>
@@ -795,6 +826,38 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Executes a single signed REST request bounded by <paramref name="timeout"/> (including any rate-limiter wait),
+        /// without HTTP 429 retry sleeps. Returns <c>null</c> if the time budget expires before sending the request.
+        /// </summary>
+        private protected IRestResponse ExecuteBoundedRestRequestWithSignature(
+            IRestRequest request,
+            IDictionary<string, object> parameters,
+            TimeSpan timeout)
+        {
+            if (timeout <= TimeSpan.Zero)
+            {
+                return null;
+            }
+
+            var stopwatch = Stopwatch.StartNew();
+            if (_restRateLimiter != null && !_restRateLimiter.WaitToProceed(timeout))
+            {
+                return null;
+            }
+
+            var remainingMs = (int)(timeout - stopwatch.Elapsed).TotalMilliseconds;
+            if (remainingMs <= 0)
+            {
+                return null;
+            }
+
+            request.Timeout = remainingMs;
+            request.ReadWriteTimeout = remainingMs;
+            SignRequest(request, parameters);
+            return _restClient.Execute(request);
+        }
+
+        /// <summary>
         /// Executes a REST request internally with optional signature authentication.
         /// Handles rate limiting and retries failed requests due to HTTP 429 responses.
         /// </summary>
@@ -820,26 +883,7 @@ namespace QuantConnect.Brokerages.Binance
 
                 if (useSignature)
                 {
-                    request.AddOrUpdateHeader(KeyHeader, ApiKey);
-
-                    if (body != null)
-                    {
-                        // Remove the old 'signature' before generating a new authenticated token
-                        body.Remove("signature");
-
-                        body["timestamp"] = GetNonce();
-                        body["signature"] = AuthenticationToken(body.ToQueryString());
-
-                        request.AddOrUpdateParameter("application/x-www-form-urlencoded", Encoding.UTF8.GetBytes(body.ToQueryString()), ParameterType.RequestBody);
-                    }
-                    else
-                    {
-                        var nonce = GetNonce();
-                        var queryString = $"timestamp={nonce}";
-
-                        request.AddOrUpdateParameter("timestamp", nonce.ToStringInvariant(), ParameterType.QueryString);
-                        request.AddOrUpdateParameter("signature", AuthenticationToken(queryString), ParameterType.QueryString);
-                    }
+                    SignRequest(request, body);
                 }
 
                 response = _restClient.Execute(request);
@@ -848,6 +892,43 @@ namespace QuantConnect.Brokerages.Binance
             } while (++attempts < maxAttempts && (int)response.StatusCode == 429 && !_cancellationToken.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(1 * attempts)));
 
             return response;
+        }
+
+        private void SignRequest(IRestRequest request, IDictionary<string, object> body)
+        {
+            request.AddOrUpdateHeader(KeyHeader, ApiKey);
+
+            if (body != null)
+            {
+                // Remove the old 'signature' before generating a new authenticated token
+                body.Remove("signature");
+
+                body["timestamp"] = GetNonce();
+                if (request.Method == Method.GET)
+                {
+                    var queryString = string.Join("&", body.Select(pair =>
+                        $"{Uri.EscapeDataString(pair.Key)}={Uri.EscapeDataString(pair.Value?.ToString() ?? string.Empty)}"));
+                    body["signature"] = AuthenticationToken(queryString);
+
+                    foreach (var pair in body)
+                    {
+                        request.AddOrUpdateParameter(pair.Key, pair.Value?.ToString(), ParameterType.QueryString);
+                    }
+                }
+                else
+                {
+                    body["signature"] = AuthenticationToken(body.ToQueryString());
+                    request.AddOrUpdateParameter("application/x-www-form-urlencoded", Encoding.UTF8.GetBytes(body.ToQueryString()), ParameterType.RequestBody);
+                }
+            }
+            else
+            {
+                var nonce = GetNonce();
+                var queryString = $"timestamp={nonce}";
+
+                request.AddOrUpdateParameter("timestamp", nonce.ToStringInvariant(), ParameterType.QueryString);
+                request.AddOrUpdateParameter("signature", AuthenticationToken(queryString), ParameterType.QueryString);
+            }
         }
 
         private decimal GetTickerPrice(Order order)
