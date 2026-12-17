@@ -46,24 +46,12 @@ namespace QuantConnect.Brokerages.Binance
         {
             if (webSocketMessage.Data is ExternalOrderVerificationResult verificationResult)
             {
-                if (!_pendingExternalOrders.Remove(verificationResult.Key, out var pendingEvents) || !verificationResult.IsInAccountScope)
+                if (!_pendingExternalOrders.Remove(verificationResult.Key, out var pendingEvents))
                 {
                     return;
                 }
 
-                while (pendingEvents.TryDequeue(out var pending))
-                {
-                    switch (pending.Action)
-                    {
-                        case ExecutionAction.NewOrder:
-                            EmitNewBrokerageOrder(pending.Execution);
-                            break;
-                        case ExecutionAction.Cancel:
-                        case ExecutionAction.Fill:
-                            OnFillOrder(pending.Execution);
-                            break;
-                    }
-                }
+                ReplayPendingEvents(pendingEvents, verificationResult.IsInAccountScope);
                 return;
             }
 
@@ -91,11 +79,23 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     if (action != ExecutionAction.None &&
                         !string.IsNullOrWhiteSpace(execution.Symbol) &&
-                        !string.IsNullOrWhiteSpace(execution.OrderId) &&
-                        _pendingExternalOrders.TryGetValue(new PendingOrderKey(execution.Symbol, execution.OrderId), out var pendingEvents))
+                        !string.IsNullOrWhiteSpace(execution.OrderId))
                     {
-                        pendingEvents.Enqueue((action, execution));
-                        return;
+                        var pendingKey = new PendingOrderKey(execution.Symbol, execution.OrderId);
+                        if (_pendingExternalOrders.TryGetValue(pendingKey, out var pendingEvents))
+                        {
+                            if (GetLeanOrder(execution.AlgoOrderId, execution.Symbol) == null &&
+                                GetLeanOrder(execution.OrderId, execution.Symbol) == null)
+                            {
+                                pendingEvents.Enqueue((action, execution));
+                                return;
+                            }
+
+                            // Lean now tracks this exact (symbol, orderId) (e.g. imported via GetOpenOrders during startup):
+                            // flush queued fills/cancels in order without admitting unverified external orders.
+                            _pendingExternalOrders.Remove(pendingKey);
+                            ReplayPendingEvents(pendingEvents, allowExternalNewOrder: false);
+                        }
                     }
 
                     switch (action)
@@ -115,6 +115,31 @@ namespace QuantConnect.Brokerages.Binance
             {
                 OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Error, -1, $"Parsing wss message failed. Data: {e.Message} Exception: {exception}"));
                 throw;
+            }
+        }
+
+        private void ReplayPendingEvents(Queue<(ExecutionAction Action, Execution Execution)> pendingEvents, bool allowExternalNewOrder)
+        {
+            while (pendingEvents.TryDequeue(out var pending))
+            {
+                switch (pending.Action)
+                {
+                    case ExecutionAction.NewOrder:
+                        if (allowExternalNewOrder)
+                        {
+                            EmitNewBrokerageOrder(pending.Execution);
+                        }
+                        break;
+                    case ExecutionAction.Cancel:
+                    case ExecutionAction.Fill:
+                        if (allowExternalNewOrder ||
+                            GetLeanOrder(pending.Execution.AlgoOrderId, pending.Execution.Symbol) != null ||
+                            GetLeanOrder(pending.Execution.OrderId, pending.Execution.Symbol) != null)
+                        {
+                            OnFillOrder(pending.Execution);
+                        }
+                        break;
+                }
             }
         }
 

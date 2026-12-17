@@ -730,6 +730,251 @@ namespace QuantConnect.Brokerages.Binance.Tests
             }
         }
 
+        [Test]
+        public void FailedExternalLookup_PreservesFillsAndCancelsForOrdersImportedByLean_WithoutAdmittingUnverifiedExternalOrders()
+        {
+            using var lookupsEntered = new CountdownEvent(4);
+            using var releaseLookups = new ManualResetEventSlim(false);
+            using var server = new LocalHttpServer(req =>
+            {
+                if (req.Method == "POST" && req.Path == "/sapi/v2/margin/listen-key")
+                {
+                    return (200, "{\"listenKey\":\"keyA\"}");
+                }
+                if (req.Method == "DELETE" && req.Path == "/sapi/v2/margin/listen-key")
+                {
+                    return (200, string.Empty);
+                }
+                if (req.Method == "GET" && req.Path == "/sapi/v1/margin/account")
+                {
+                    return (200, "{\"userAssets\":[]}");
+                }
+                if (req.Method == "GET" && req.Path == "/sapi/v1/margin/openOrders")
+                {
+                    // Startup open-orders snapshot imports 6002, 6003, and 6005 (NOT 6004)
+                    return (200, "[" +
+                        "{\"symbol\":\"BTCUSDT\",\"orderId\":6002,\"orderListId\":-1,\"price\":\"65000\",\"origQty\":\"0.5\",\"executedQty\":\"0\",\"status\":\"NEW\",\"type\":\"LIMIT\",\"side\":\"BUY\",\"time\":1700000000000}," +
+                        "{\"symbol\":\"BTCUSDT\",\"orderId\":6003,\"orderListId\":-1,\"price\":\"64500\",\"origQty\":\"1.0\",\"executedQty\":\"0\",\"status\":\"NEW\",\"type\":\"LIMIT\",\"side\":\"BUY\",\"time\":1700000000000}," +
+                        "{\"symbol\":\"BTCUSDT\",\"orderId\":6005,\"orderListId\":-1,\"price\":\"64000\",\"origQty\":\"1.0\",\"executedQty\":\"0\",\"status\":\"NEW\",\"type\":\"LIMIT\",\"side\":\"BUY\",\"time\":1700000000000}" +
+                        "]");
+                }
+                if (req.Method == "GET" && req.Path == "/sapi/v1/margin/order")
+                {
+                    lookupsEntered.Signal();
+                    releaseLookups.Wait(TimeSpan.FromSeconds(10));
+                    return (500, "{\"msg\":\"internal error\"}");
+                }
+                return (404, string.Empty);
+            });
+
+            // Deliver NEW events during socket open before GetOpenOrders() imports open orders into Lean:
+            // - 6002: imported by GetOpenOrders(), then filled while lookup is pending and later returns HTTP 500
+            // - 6003: partial fill arrives BEFORE GetOpenOrders() imports it, then lookup fails with HTTP 500 (no later WS event)
+            // - 6004: never imported by Lean, fill arrives, then lookup fails with HTTP 500 -> must NOT be admitted or filled
+            // - 6005: imported by GetOpenOrders(), then canceled while lookup is pending and later returns HTTP 500
+            var fakeWs = new FakeWebSocket(ws =>
+            {
+                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6002", "LIMIT", "BUY", "NEW", "NEW", "0.5", "0", "65000"));
+                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6003", "LIMIT", "BUY", "NEW", "NEW", "1.0", "0", "64500"));
+                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6003", "LIMIT", "BUY", "TRADE", "PARTIALLY_FILLED", "1.0", "0.25", "64500"));
+                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6004", "LIMIT", "BUY", "NEW", "NEW", "0.5", "0", "66000"));
+                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6004", "LIMIT", "BUY", "TRADE", "FILLED", "0.5", "0.5", "66000"));
+                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6005", "LIMIT", "BUY", "NEW", "NEW", "1.0", "0", "64000"));
+            });
+
+            var btcUsdt = Symbol.Create("BTCUSDT", SecurityType.Crypto, Market.Binance);
+            var (algorithm, orderProcessor) = CreateMockAlgorithm(AccountType.Margin, btcUsdt);
+            using var brokerage = new TestableCrossMarginBrokerage(
+                TestApiKey, TestApiSecret, server.BaseUrl, SpotDataWsUrl, SpotOrderWsUrl, algorithm.Object, fakeWs);
+
+            var warnings = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) =>
+            {
+                if (e.Type == BrokerageMessageType.Warning)
+                {
+                    warnings.Enqueue(e);
+                }
+            };
+
+            var notifiedOrders = new ConcurrentQueue<Order>();
+            brokerage.NewBrokerageOrderNotification += (_, e) => notifiedOrders.Enqueue(e.Order);
+
+            var orderEvents = new ConcurrentQueue<OrderEvent>();
+            brokerage.OrdersStatusChanged += (_, events) =>
+            {
+                foreach (var orderEvent in events)
+                {
+                    orderEvents.Enqueue(orderEvent);
+                }
+            };
+
+            try
+            {
+                // Startup Step 1: LoadCashBalance opens the socket and queues all 4 lookups (held on server)
+                brokerage.GetCashBalance();
+                Assert.IsTrue(lookupsEntered.Wait(TimeSpan.FromSeconds(5)), "All 4 startup lookups should be in-flight.");
+
+                // Startup Step 2: BrokerageSetupHandler imports open orders from GetOpenOrders() into Lean
+                var importedOpenOrders = brokerage.GetOpenOrders();
+                Assert.AreEqual(3, importedOpenOrders.Count);
+                var nextOrderId = 1;
+                foreach (var openOrder in importedOpenOrders)
+                {
+                    WithOrderId(openOrder, nextOrderId++);
+                    orderProcessor.AddOrder(openOrder);
+                }
+
+                var imported6002 = importedOpenOrders.Single(o => o.BrokerId.Contains("6002"));
+                var imported6003 = importedOpenOrders.Single(o => o.BrokerId.Contains("6003"));
+                var imported6005 = importedOpenOrders.Single(o => o.BrokerId.Contains("6005"));
+                Assert.AreSame(imported6002, brokerage.GetLeanOrder("6002", "BTCUSDT"));
+                Assert.AreSame(imported6003, brokerage.GetLeanOrder("6003", "BTCUSDT"));
+                Assert.AreSame(imported6005, brokerage.GetLeanOrder("6005", "BTCUSDT"));
+                Assert.IsNull(brokerage.GetLeanOrder("6004", "BTCUSDT"));
+
+                // Deliver live fill for 6002 and cancel for 6005 while lookups are still held
+                fakeWs.SimulateMessage(BuildExecutionReport("BTCUSDT", "6002", "LIMIT", "BUY", "TRADE", "FILLED", "0.5", "0.5", "65000"));
+                fakeWs.SimulateMessage(BuildExecutionReport("BTCUSDT", "6005", "LIMIT", "BUY", "CANCELED", "CANCELED", "1.0", "0", "64000"));
+
+                // Release all 4 lookups -> every lookup fails with HTTP 500
+                releaseLookups.Set();
+
+                Assert.IsTrue(
+                    WaitUntil(() =>
+                        warnings.Count == 4 &&
+                        orderEvents.Any(e => e.OrderId == imported6002.Id && e.Status == OrderStatus.Filled) &&
+                        orderEvents.Any(e => e.OrderId == imported6003.Id && e.Status == OrderStatus.PartiallyFilled) &&
+                        orderEvents.Any(e => e.OrderId == imported6005.Id && e.Status == OrderStatus.Canceled),
+                        TimeSpan.FromSeconds(5)),
+                    "Fills and cancellations for orders imported by Lean must survive a failed external lookup.");
+                Thread.Sleep(50);
+
+                Assert.IsEmpty(notifiedOrders, "Failed lookups must never admit unverified external orders or duplicate imported ones.");
+
+                var fill6002 = orderEvents.Single(e => e.OrderId == imported6002.Id);
+                Assert.AreEqual(OrderStatus.Filled, fill6002.Status);
+                Assert.AreEqual(0.5m, fill6002.FillQuantity);
+                Assert.AreEqual(65000m, fill6002.FillPrice);
+
+                var partial6003 = orderEvents.Single(e => e.OrderId == imported6003.Id);
+                Assert.AreEqual(OrderStatus.PartiallyFilled, partial6003.Status);
+                Assert.AreEqual(0.25m, partial6003.FillQuantity);
+                Assert.AreEqual(64500m, partial6003.FillPrice);
+
+                var cancel6005 = orderEvents.Single(e => e.OrderId == imported6005.Id);
+                Assert.AreEqual(OrderStatus.Canceled, cancel6005.Status);
+
+                Assert.AreEqual(3, orderEvents.Count, "Untracked order 6004 must not emit any order events.");
+            }
+            finally
+            {
+                releaseLookups.Set();
+            }
+        }
+
+        [Test]
+        public void IsolatedOrderBurst_PreservesTradingRateLimitCapacity_AndStaysWithinOverallWindow()
+        {
+            var lookupCount = 0;
+            using var server = new LocalHttpServer(req =>
+            {
+                if (req.Method == "POST" && req.Path == "/sapi/v2/margin/listen-key")
+                {
+                    return (200, "{\"listenKey\":\"keyA\"}");
+                }
+                if (req.Method == "DELETE" && req.Path == "/sapi/v2/margin/listen-key")
+                {
+                    return (200, string.Empty);
+                }
+                if (req.Method == "GET" && req.Path == "/sapi/v1/margin/account")
+                {
+                    return (200, "{\"userAssets\":[]}");
+                }
+                if (req.Method == "POST" && req.Path == "/sapi/v1/margin/order")
+                {
+                    return (200, "{\"symbol\":\"BTCUSDT\",\"orderId\":50010,\"transactTime\":1700000000000}");
+                }
+                if (req.Method == "DELETE" && req.Path == "/sapi/v1/margin/order")
+                {
+                    return (200, "{\"symbol\":\"BTCUSDT\",\"orderId\":1001,\"status\":\"CANCELED\"}");
+                }
+                if (req.Method == "GET" && req.Path == "/sapi/v1/margin/order")
+                {
+                    Interlocked.Increment(ref lookupCount);
+                    return (400, "{\"code\":-2013,\"msg\":\"Order does not exist.\"}");
+                }
+                return (404, string.Empty);
+            });
+
+            var fakeWs = new FakeWebSocket();
+            var btcUsdt = Symbol.Create("BTCUSDT", SecurityType.Crypto, Market.Binance);
+            var ethUsdt = Symbol.Create("ETHUSDT", SecurityType.Crypto, Market.Binance);
+            var (algorithm, orderProcessor) = CreateMockAlgorithm(AccountType.Margin, btcUsdt, ethUsdt);
+            // Default LiveNodePacket uses DeploymentTarget.CloudPlatform (33 REST permits per 10 seconds)
+            using var brokerage = new TestableCrossMarginBrokerage(
+                TestApiKey, TestApiSecret, server.BaseUrl, SpotDataWsUrl, SpotOrderWsUrl, algorithm.Object, fakeWs);
+
+            var warnings = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) =>
+            {
+                if (e.Type == BrokerageMessageType.Warning)
+                {
+                    warnings.Enqueue(e);
+                }
+            };
+
+            var notifiedOrders = new ConcurrentQueue<Order>();
+            brokerage.NewBrokerageOrderNotification += (_, e) => notifiedOrders.Enqueue(e.Order);
+
+            var orderEvents = new ConcurrentQueue<OrderEvent>();
+            brokerage.OrdersStatusChanged += (_, events) =>
+            {
+                foreach (var orderEvent in events)
+                {
+                    orderEvents.Enqueue(orderEvent);
+                }
+            };
+
+            // Consumes 2 of the 33 permits (POST listen-key + GET account), leaving 31 permits in the 10-second window
+            brokerage.GetCashBalance();
+
+            var trackedOrder = WithOrderId(new LimitOrder(btcUsdt, 1m, 60000m, DateTime.UtcNow), 1);
+            trackedOrder.BrokerId.Add("1001");
+            orderProcessor.AddOrder(trackedOrder);
+
+            // Burst 40 distinct isolated ETHUSDT NEW reports (> the remaining 31 permits and > the full 33-permit window)
+            const int burstSize = 40;
+            for (var i = 0; i < burstSize; i++)
+            {
+                fakeWs.SimulateMessage(BuildExecutionReport("ETHUSDT", (9000 + i).ToString(), "LIMIT", "BUY", "NEW", "NEW", "1", "0", "3500"));
+            }
+
+            // All 40 background verifications should settle quickly: capped at 8 REST lookups + 32 fast budget rejections
+            Assert.IsTrue(
+                WaitUntil(() => Volatile.Read(ref lookupCount) + warnings.Count == burstSize, TimeSpan.FromSeconds(3)),
+                $"Expected all {burstSize} burst verifications to settle promptly (lookups={Volatile.Read(ref lookupCount)}, warnings={warnings.Count}).");
+            Thread.Sleep(50);
+
+            Assert.AreEqual(8, Volatile.Read(ref lookupCount),
+                "Background verification must be capped at 25% (8 of 33) of the CloudPlatform window.");
+            Assert.AreEqual(burstSize - 8, warnings.Count,
+                "Excess unverified external orders beyond the verification budget must fail closed with a warning.");
+            Assert.IsEmpty(notifiedOrders);
+
+            // CancelOrder and PlaceOrder must run immediately using reserved trading permits (no 10s rate-limit stall)
+            var sw = Stopwatch.StartNew();
+            Assert.IsTrue(brokerage.CancelOrder(trackedOrder));
+            var secondOrder = WithOrderId(new LimitOrder(btcUsdt, 0.5m, 59000m, DateTime.UtcNow), 2);
+            orderProcessor.AddOrder(secondOrder);
+            Assert.IsTrue(brokerage.PlaceOrder(secondOrder));
+            sw.Stop();
+
+            Assert.Less(sw.Elapsed, TimeSpan.FromSeconds(1),
+                $"Trading requests must not stall on the rate limiter after an isolated order burst (took {sw.Elapsed.TotalMilliseconds:0}ms).");
+            Assert.IsTrue(orderEvents.Any(e => e.OrderId == 1 && e.Status == OrderStatus.Canceled));
+            Assert.LessOrEqual(server.Requests.Count, 33, "Total REST requests must stay within the existing 33-permit window.");
+        }
+
         [TestCase(500, "{\"msg\":\"internal error\"}", TestName = "Server500_WarnsAndSkips")]
         [TestCase(429, "{\"code\":-1003,\"msg\":\"Too many requests\"}", TestName = "RateLimit429_WarnsAndSkipsWithoutRetry")]
         [TestCase(400, "{\"code\":-1021,\"msg\":\"Timestamp outside recvWindow\"}", TestName = "BadRequestOtherCode_WarnsAndSkips")]
@@ -937,6 +1182,69 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.AreEqual(1, warnings.Count);
             Assert.IsEmpty(server.Requests);
             Assert.Less(sw.Elapsed, TimeSpan.FromSeconds(2));
+        }
+
+        [Test]
+        public async Task ActiveTradingConsumption_ReservesHeadroomFromExternalOrderVerification()
+        {
+            using var server = new LocalHttpServer(req =>
+            {
+                if (req.Method == "GET" && req.Path == "/sapi/v1/margin/account")
+                {
+                    return (200, "{\"userAssets\":[]}");
+                }
+                if (req.Method == "GET" && req.Path == "/sapi/v1/margin/order")
+                {
+                    return (200, "{\"symbol\":\"BTCUSDT\",\"orderId\":4010,\"status\":\"NEW\",\"isIsolated\":false}");
+                }
+                return (404, string.Empty);
+            });
+
+            // 8 permits / 10s -> 4 permits (50%) always reserved for trading; maxTotalForLookup = 4
+            using var rateGate = new RateGate(8, TimeSpan.FromSeconds(10));
+            using var client = new BinanceCrossMarginRestApiClient(
+                new SymbolPropertiesDatabaseSymbolMapper(Market.Binance), null, TestApiKey, TestApiSecret, server.BaseUrl, rateGate)
+            {
+                ExternalOrderLookupTimeout = TimeSpan.FromSeconds(5)
+            };
+
+            var warnings = new ConcurrentQueue<BrokerageMessageEvent>();
+            client.Message += (_, e) =>
+            {
+                if (e.Type == BrokerageMessageType.Warning)
+                {
+                    warnings.Enqueue(e);
+                }
+            };
+
+            // Trading uses 4 of the 8 permits, leaving exactly the 4-permit trading reserve
+            for (var i = 0; i < 4; i++)
+            {
+                client.GetCashBalance();
+            }
+
+            // External order verification must fail fast without consuming any reserved trading permits
+            var lookupSw = Stopwatch.StartNew();
+            var verified = await client.IsOrderInAccountScopeAsync("BTCUSDT", "4010");
+            lookupSw.Stop();
+
+            Assert.IsFalse(verified);
+            Assert.AreEqual(1, warnings.Count);
+            Assert.Less(lookupSw.Elapsed, TimeSpan.FromSeconds(1));
+            Assert.IsEmpty(server.Requests.Where(r => r.Path == "/sapi/v1/margin/order"),
+                "Verification must not spend permits inside the reserved trading headroom.");
+
+            // All 4 remaining permits must still be immediately available for trading calls
+            var tradingSw = Stopwatch.StartNew();
+            for (var i = 0; i < 4; i++)
+            {
+                client.GetCashBalance();
+            }
+            tradingSw.Stop();
+
+            Assert.Less(tradingSw.Elapsed, TimeSpan.FromSeconds(1),
+                $"All 4 reserved trading permits should succeed immediately (took {tradingSw.Elapsed.TotalMilliseconds:0}ms).");
+            Assert.AreEqual(8, server.Requests.Count);
         }
 
         private static IEnumerable<TestCaseData> MarginV2NonExecutionPayloads

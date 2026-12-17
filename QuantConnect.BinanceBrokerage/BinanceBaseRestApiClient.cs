@@ -47,6 +47,9 @@ namespace QuantConnect.Brokerages.Binance
         private readonly IRestClient _restClient;
         private readonly Lazy<HttpClient> _boundedHttpClient = new(() => new HttpClient { Timeout = Timeout.InfiniteTimeSpan });
         private readonly object _listenKeyLocker = new();
+        private readonly object _rateBudgetLocker = new();
+        private readonly Queue<long> _restPermitExitTimes = new();
+        private readonly Queue<long> _externalLookupPermitExitTimes = new();
 
         /// <summary>
         /// The rate limiter used to control the frequency of REST API requests.
@@ -849,6 +852,7 @@ namespace QuantConnect.Brokerages.Binance
         /// <summary>
         /// Executes a single signed GET request bounded by a total wall-clock <paramref name="timeout"/>
         /// from rate-limiter acquisition through reading the final response byte, without HTTP 429 retry sleeps.
+        /// Reserves capacity in the shared REST rate limiter for trading requests so verification bursts cannot starve orders.
         /// </summary>
         private protected async Task<(HttpStatusCode StatusCode, string ReasonPhrase, string Content)> ExecuteBoundedGetWithSignatureAsync(
             string endpoint,
@@ -874,32 +878,94 @@ namespace QuantConnect.Brokerages.Binance
             cancellationToken.ThrowIfCancellationRequested();
             clientToken.ThrowIfCancellationRequested();
 
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(clientToken, cancellationToken);
+            linkedCts.CancelAfter(timeout);
+
             var stopwatch = Stopwatch.StartNew();
             if (_restRateLimiter != null)
             {
-                bool acquired;
-                try
-                {
-                    acquired = _restRateLimiter.WaitToProceed(timeout);
-                }
-                catch (ObjectDisposedException)
-                {
-                    throw new OperationCanceledException();
-                }
+                var totalLimit = _restRateLimiter.Occurrences;
+                var windowMs = _restRateLimiter.TimeUnitMilliseconds;
+                // Cap background verification at 25% of the window and always keep at least 50% reserved for trading requests
+                var maxLookupPermits = totalLimit <= 1 ? 1 : Math.Max(1, totalLimit / 4);
+                var tradingReserve = totalLimit <= 1 ? 0 : Math.Max(1, totalLimit / 2);
+                var maxTotalForLookup = totalLimit - tradingReserve;
 
-                cancellationToken.ThrowIfCancellationRequested();
-                clientToken.ThrowIfCancellationRequested();
-
-                if (!acquired)
+                while (true)
                 {
-                    throw new TimeoutException("Lookup timed out waiting for rate limiter.");
-                }
-            }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    clientToken.ThrowIfCancellationRequested();
 
-            var remaining = timeout - stopwatch.Elapsed;
-            if (remaining <= TimeSpan.Zero)
-            {
-                throw new TimeoutException("Lookup timed out waiting for rate limiter.");
+                    var remaining = timeout - stopwatch.Elapsed;
+                    if (remaining <= TimeSpan.Zero)
+                    {
+                        throw new TimeoutException($"Lookup timed out after {timeout.TotalMilliseconds:0}ms.");
+                    }
+
+                    long waitMs;
+                    lock (_rateBudgetLocker)
+                    {
+                        var now = Environment.TickCount64;
+                        PruneExpiredPermits(_restPermitExitTimes, now);
+                        PruneExpiredPermits(_externalLookupPermitExitTimes, now);
+
+                        if (_externalLookupPermitExitTimes.Count < maxLookupPermits &&
+                            _restPermitExitTimes.Count < maxTotalForLookup)
+                        {
+                            bool acquired;
+                            try
+                            {
+                                acquired = _restRateLimiter.WaitToProceed(TimeSpan.Zero);
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                                throw new OperationCanceledException();
+                            }
+
+                            if (!acquired)
+                            {
+                                throw new TimeoutException("REST rate limiter has no immediate capacity for external order verification.");
+                            }
+
+                            var exitTime = now + windowMs;
+                            _restPermitExitTimes.Enqueue(exitTime);
+                            _externalLookupPermitExitTimes.Enqueue(exitTime);
+                            break;
+                        }
+
+                        var nextEligibleTime = now;
+                        if (_externalLookupPermitExitTimes.Count >= maxLookupPermits &&
+                            _externalLookupPermitExitTimes.TryPeek(out var lookupExpiry))
+                        {
+                            nextEligibleTime = Math.Max(nextEligibleTime, lookupExpiry);
+                        }
+                        if (_restPermitExitTimes.Count >= maxTotalForLookup &&
+                            _restPermitExitTimes.TryPeek(out var restExpiry))
+                        {
+                            nextEligibleTime = Math.Max(nextEligibleTime, restExpiry);
+                        }
+
+                        waitMs = Math.Max(1, nextEligibleTime - now);
+                    }
+
+                    if (waitMs >= remaining.TotalMilliseconds)
+                    {
+                        throw new TimeoutException("External order verification rate budget exhausted within lookup timeout.");
+                    }
+
+                    try
+                    {
+                        await Task.Delay((int)Math.Min(waitMs, int.MaxValue), linkedCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (clientToken.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+                    {
+                        throw new OperationCanceledException();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw new TimeoutException($"Lookup timed out after {timeout.TotalMilliseconds:0}ms.");
+                    }
+                }
             }
 
             var baseUrl = _restClient.BaseUrl?.ToString();
@@ -920,9 +986,6 @@ namespace QuantConnect.Brokerages.Binance
             using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
             request.Headers.TryAddWithoutValidation(KeyHeader, ApiKey);
 
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(clientToken, cancellationToken);
-            linkedCts.CancelAfter(remaining);
-
             try
             {
                 using var response = await _boundedHttpClient.Value
@@ -938,6 +1001,14 @@ namespace QuantConnect.Brokerages.Binance
             catch (Exception) when (linkedCts.IsCancellationRequested)
             {
                 throw new TimeoutException($"Lookup timed out after {timeout.TotalMilliseconds:0}ms.");
+            }
+        }
+
+        private static void PruneExpiredPermits(Queue<long> exitTimes, long now)
+        {
+            while (exitTimes.TryPeek(out var exitTime) && exitTime <= now)
+            {
+                exitTimes.Dequeue();
             }
         }
 
@@ -963,6 +1034,13 @@ namespace QuantConnect.Brokerages.Binance
                         "The API request has been rate limited. To avoid this message, please reduce the frequency of API calls."));
 
                     _restRateLimiter.WaitToProceed();
+                }
+
+                lock (_rateBudgetLocker)
+                {
+                    var permitNow = Environment.TickCount64;
+                    PruneExpiredPermits(_restPermitExitTimes, permitNow);
+                    _restPermitExitTimes.Enqueue(permitNow + _restRateLimiter.TimeUnitMilliseconds);
                 }
 
                 if (useSignature)
