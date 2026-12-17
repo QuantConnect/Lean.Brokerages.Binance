@@ -118,6 +118,57 @@ namespace QuantConnect.Brokerages.Binance
             }
         }
 
+        private void DiscardPendingPreBalanceFills()
+        {
+            // Fills received before or during the initial GetCashBalance() snapshot are already reflected
+            // in startup cash; drop them from pending verification queues so later replay cannot double-book them.
+            _messageHandler?.WithLockedStream(() =>
+            {
+                if (_pendingExternalOrders.Count == 0)
+                {
+                    return;
+                }
+
+                List<PendingOrderKey> completedKeys = null;
+                foreach (var kvp in _pendingExternalOrders)
+                {
+                    var queue = kvp.Value;
+                    var count = queue.Count;
+                    var terminated = false;
+                    for (var i = 0; i < count; i++)
+                    {
+                        var item = queue.Dequeue();
+                        if (item.Action == ExecutionAction.NewOrder)
+                        {
+                            queue.Enqueue(item);
+                            continue;
+                        }
+
+                        if (item.Action == ExecutionAction.Cancel ||
+                            string.Equals(item.Execution.ExecutionType, "EXPIRED", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(item.Execution.OrderStatus, "FILLED", StringComparison.OrdinalIgnoreCase))
+                        {
+                            terminated = true;
+                        }
+                    }
+
+                    if (terminated || queue.Count == 0)
+                    {
+                        completedKeys ??= new List<PendingOrderKey>();
+                        completedKeys.Add(kvp.Key);
+                    }
+                }
+
+                if (completedKeys != null)
+                {
+                    foreach (var key in completedKeys)
+                    {
+                        _pendingExternalOrders.Remove(key);
+                    }
+                }
+            });
+        }
+
         private void ReplayPendingEvents(Queue<(ExecutionAction Action, Execution Execution)> pendingEvents, bool allowExternalNewOrder)
         {
             while (pendingEvents.TryDequeue(out var pending))

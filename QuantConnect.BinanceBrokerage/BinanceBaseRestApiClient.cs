@@ -30,6 +30,7 @@ using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -43,13 +44,13 @@ namespace QuantConnect.Brokerages.Binance
     /// </summary>
     public abstract class BinanceBaseRestApiClient : IDisposable
     {
+        // Keyed by RateGate instance so all clients sharing a gate (e.g. pre-session history and margin trading) share one budget
+        private static readonly ConditionalWeakTable<RateGate, RateGateBudget> _rateGateBudgets = new();
         private readonly ISecurityProvider _securityProvider;
         private readonly IRestClient _restClient;
         private readonly Lazy<HttpClient> _boundedHttpClient = new(() => new HttpClient { Timeout = Timeout.InfiniteTimeSpan });
         private readonly object _listenKeyLocker = new();
-        private readonly object _rateBudgetLocker = new();
-        private readonly Queue<long> _restPermitExitTimes = new();
-        private readonly Queue<long> _externalLookupPermitExitTimes = new();
+        private readonly RateGateBudget _rateBudget;
 
         /// <summary>
         /// The rate limiter used to control the frequency of REST API requests.
@@ -153,6 +154,7 @@ namespace QuantConnect.Brokerages.Binance
             ApiKey = apiKey;
             ApiSecret = apiSecret;
             _restRateLimiter = restRateLimiter;
+            _rateBudget = restRateLimiter != null ? _rateGateBudgets.GetOrCreateValue(restRateLimiter) : null;
         }
 
         /// <summary>
@@ -903,14 +905,14 @@ namespace QuantConnect.Brokerages.Binance
                     }
 
                     long waitMs;
-                    lock (_rateBudgetLocker)
+                    lock (_rateBudget.SyncRoot)
                     {
                         var now = Environment.TickCount64;
-                        PruneExpiredPermits(_restPermitExitTimes, now);
-                        PruneExpiredPermits(_externalLookupPermitExitTimes, now);
+                        PruneExpiredPermits(_rateBudget.RestPermitExitTimes, now);
+                        PruneExpiredPermits(_rateBudget.ExternalLookupPermitExitTimes, now);
 
-                        if (_externalLookupPermitExitTimes.Count < maxLookupPermits &&
-                            _restPermitExitTimes.Count < maxTotalForLookup)
+                        if (_rateBudget.ExternalLookupPermitExitTimes.Count < maxLookupPermits &&
+                            _rateBudget.RestPermitExitTimes.Count < maxTotalForLookup)
                         {
                             bool acquired;
                             try
@@ -928,19 +930,19 @@ namespace QuantConnect.Brokerages.Binance
                             }
 
                             var exitTime = now + windowMs;
-                            _restPermitExitTimes.Enqueue(exitTime);
-                            _externalLookupPermitExitTimes.Enqueue(exitTime);
+                            _rateBudget.RestPermitExitTimes.Enqueue(exitTime);
+                            _rateBudget.ExternalLookupPermitExitTimes.Enqueue(exitTime);
                             break;
                         }
 
                         var nextEligibleTime = now;
-                        if (_externalLookupPermitExitTimes.Count >= maxLookupPermits &&
-                            _externalLookupPermitExitTimes.TryPeek(out var lookupExpiry))
+                        if (_rateBudget.ExternalLookupPermitExitTimes.Count >= maxLookupPermits &&
+                            _rateBudget.ExternalLookupPermitExitTimes.TryPeek(out var lookupExpiry))
                         {
                             nextEligibleTime = Math.Max(nextEligibleTime, lookupExpiry);
                         }
-                        if (_restPermitExitTimes.Count >= maxTotalForLookup &&
-                            _restPermitExitTimes.TryPeek(out var restExpiry))
+                        if (_rateBudget.RestPermitExitTimes.Count >= maxTotalForLookup &&
+                            _rateBudget.RestPermitExitTimes.TryPeek(out var restExpiry))
                         {
                             nextEligibleTime = Math.Max(nextEligibleTime, restExpiry);
                         }
@@ -1012,6 +1014,20 @@ namespace QuantConnect.Brokerages.Binance
             }
         }
 
+        private void RecordRestPermitLocked()
+        {
+            var permitNow = Environment.TickCount64;
+            PruneExpiredPermits(_rateBudget.RestPermitExitTimes, permitNow);
+            _rateBudget.RestPermitExitTimes.Enqueue(permitNow + _restRateLimiter.TimeUnitMilliseconds);
+        }
+
+        private sealed class RateGateBudget
+        {
+            public object SyncRoot { get; } = new();
+            public Queue<long> RestPermitExitTimes { get; } = new();
+            public Queue<long> ExternalLookupPermitExitTimes { get; } = new();
+        }
+
         /// <summary>
         /// Executes a REST request internally with optional signature authentication.
         /// Handles rate limiting and retries failed requests due to HTTP 429 responses.
@@ -1028,19 +1044,27 @@ namespace QuantConnect.Brokerages.Binance
 
             do
             {
-                if (!_restRateLimiter.WaitToProceed(TimeSpan.Zero))
+                bool acquiredImmediately;
+                lock (_rateBudget.SyncRoot)
+                {
+                    acquiredImmediately = _restRateLimiter.WaitToProceed(TimeSpan.Zero);
+                    if (acquiredImmediately)
+                    {
+                        RecordRestPermitLocked();
+                    }
+                }
+
+                if (!acquiredImmediately)
                 {
                     Log.Trace("Brokerage.OnMessage(): " + new BrokerageMessageEvent(BrokerageMessageType.Warning, "RateLimit",
                         "The API request has been rate limited. To avoid this message, please reduce the frequency of API calls."));
 
                     _restRateLimiter.WaitToProceed();
-                }
 
-                lock (_rateBudgetLocker)
-                {
-                    var permitNow = Environment.TickCount64;
-                    PruneExpiredPermits(_restPermitExitTimes, permitNow);
-                    _restPermitExitTimes.Enqueue(permitNow + _restRateLimiter.TimeUnitMilliseconds);
+                    lock (_rateBudget.SyncRoot)
+                    {
+                        RecordRestPermitLocked();
+                    }
                 }
 
                 if (useSignature)
