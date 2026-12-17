@@ -64,6 +64,8 @@ namespace QuantConnect.Brokerages.Binance
         private Timer _keepAliveTimer;
         private Timer _reconnectTimer;
         private Lazy<BinanceBaseRestApiClient> _apiClientLazy;
+        private volatile BinanceBaseRestApiClient _apiClient;
+        private readonly CancellationTokenSource _externalOrderVerificationCts = new();
 
         private BrokerageConcurrentMessageHandler<WebSocketMessage> _messageHandler;
         private Dictionary<TickType, DataQueueHandlerSubscriptionManager> SubscriptionManagers { get; set; }
@@ -74,27 +76,15 @@ namespace QuantConnect.Brokerages.Binance
         private bool _invalidTimeRangeHistoryLogged;
 
         private const int MaximumSymbolsPerConnection = 512;
+        private const string CrossMarginUserDataWebSocketUrl = "wss://fstream.binance.com/private/ws";
 
         /// <summary>
         /// Identifies how the user data WebSocket stream is authenticated and maintained.
         /// </summary>
         private BinanceConnectionMode _connectionMode;
 
-        private string _listenKey;
-        /// <summary>
-        /// Listen key for authenticating Binance user data stream websocket sessions
-        /// used to receive order updates across all account types
-        /// (US, Futures, Coin Futures, Margin, and Cross Margin).
-        /// </summary>
-        private string ListenKey
-        {
-            get => _listenKey;
-            set
-            {
-                _listenKey = value;
-                Log.Trace($"{nameof(BinanceBrokerage)}: Listen key was updated.");
-            }
-        }
+        internal Timer KeepAliveTimer => _keepAliveTimer;
+        internal Timer ReconnectTimer => _reconnectTimer;
 
         protected BinanceBaseRestApiClient ApiClient => _apiClientLazy?.Value;
         protected string MarketName { get; set; }
@@ -196,8 +186,7 @@ namespace QuantConnect.Brokerages.Binance
             // WebSocket is  responsible for Binance UserData stream only
             // as a result we don't need to connect user data stream if BinanceBrokerage is used as DQH only
             // or until Algorithm is actually initialized
-            ListenKey = ApiClient.CreateListenKey();
-            Connect(ApiClient.SessionId);
+            Connect(ApiClient.CreateListenKey());
         }
 
         /// <summary>
@@ -607,9 +596,21 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public override void Dispose()
         {
+            try
+            {
+                _externalOrderVerificationCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            _externalOrderVerificationCts.DisposeSafely();
             _keepAliveTimer.DisposeSafely();
             _reconnectTimer.DisposeSafely();
-            if (_apiClientLazy?.IsValueCreated == true)
+            if (_apiClient != null)
+            {
+                _apiClient.DisposeSafely();
+            }
+            else if (_apiClientLazy?.IsValueCreated == true)
             {
                 ApiClient.DisposeSafely();
             }
@@ -660,7 +661,7 @@ namespace QuantConnect.Brokerages.Binance
             ValidateSubscription();
 
             _webApiRateLimiter = GetRateLimiter(job?.DeploymentTarget ?? DeploymentTarget.LocalPlatform);
-            base.Initialize(orderWsUrl, new WebSocketClientWrapper(), httpClient: null, apiKey, apiSecret);
+            base.Initialize(orderWsUrl, CreateWebSocket(), httpClient: null, apiKey, apiSecret);
             _job = job;
             _algorithm = algorithm;
             _aggregator = aggregator;
@@ -689,36 +690,30 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     // Determine the connection mode in lazy mode because the algorithm has been initialized, and use the correct account type from the brokerage model.
                     _connectionMode = DetermineConnectionMode(dataWsUrl, orderWsUrl, _algorithm?.BrokerageModel.AccountType);
+                    if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
+                    {
+                        _webSocketBaseUrl = CrossMarginUserDataWebSocketUrl;
+                    }
                     var apiClient = GetApiClient(_symbolMapper, _algorithm?.Portfolio, restApiUrl, apiKey, apiSecret, _webApiRateLimiter);
 
                     apiClient.OrderSubmit += (s, e) => OnOrderSubmit(e);
                     apiClient.OrderStatusChanged += (s, e) => OnOrderEvent(e);
                     apiClient.Message += (s, e) => OnMessage(e);
 
+                    string sessionId = null;
                     // once we know the api endpoint we can subscribe to user data stream
                     if (_connectionMode != BinanceConnectionMode.WsApiSignature)
                     {
-                        if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
-                        {
-                            // https://developers.binance.com/docs/margin_trading/trade-data-stream#description
-                            _keepAliveTimer.Interval = 23.5 * 60 * 60 * 1000; // Margin account listen keys are valid for 24 hours, same as spot trading
-                        }
-                        ListenKey = apiClient.CreateListenKey();
+                        sessionId = apiClient.CreateListenKey();
                         _keepAliveTimer.Elapsed += (s, e) =>
                         {
                             apiClient.SessionKeepAlive();
-                            // Use for BinanceCrossMargin because it uses the same endpoint as spot trading but still requires a listen key for user data stream
-                            if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
-                            {
-                                // SessionKeepAlive() calls CreateListenKey() which produces a fresh token stored in apiClient.SessionId.
-                                // Sync ListenKey so that any subsequent WebSocket.Open sends the current valid token.
-                                ListenKey = apiClient.SessionId;
-                                WebSocket.Send(new Messages.SubscribeListenToken(apiClient.SessionId).ToJson());
-                            }
                         };
                     }
 
-                    Connect(apiClient.SessionId);
+                    // Publish before Connect so messages delivered during WebSocket startup can verify external orders
+                    _apiClient = apiClient;
+                    Connect(sessionId);
 
                     return apiClient;
                 });
@@ -735,19 +730,15 @@ namespace QuantConnect.Brokerages.Binance
             WebSocket.Open += (s, e) =>
             {
                 _keepAliveTimer.Start();
-                if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
-                {
-                    WebSocket.Send(new Messages.SubscribeListenToken(ListenKey).ToJson());
-                }
-                else if (_connectionMode == BinanceConnectionMode.WsApiSignature)
+                if (_connectionMode == BinanceConnectionMode.WsApiSignature)
                 {
                     WebSocket.Send(new Messages.SubscribeSignature(ApiKey, ApiSecret).ToJson());
                 }
             };
             WebSocket.Closed += (s, e) =>
             {
-                ApiClient.StopSession();
                 _keepAliveTimer.Stop();
+                _apiClient?.StopSession();
             };
 
             // A single connection to stream.binance.com is only valid for 24 hours; expect to be disconnected at the 24 hour mark
@@ -930,6 +921,8 @@ namespace QuantConnect.Brokerages.Binance
             }
         }
 
+        internal virtual IWebSocket CreateWebSocket() => new WebSocketClientWrapper();
+
         /// <summary>
         /// Force reconnect websocket
         /// </summary>
@@ -939,9 +932,9 @@ namespace QuantConnect.Brokerages.Binance
 
             _reconnectTimer.Start();
 
-            var url = _connectionMode == BinanceConnectionMode.StandardListenKey
-                ? $"{_webSocketBaseUrl}/{sessionId}"
-                : _webSocketBaseUrl;
+            var url = _connectionMode == BinanceConnectionMode.WsApiSignature
+                ? _webSocketBaseUrl
+                : $"{_webSocketBaseUrl}/{sessionId}";
             WebSocket.Initialize(url);
 
             ConnectSync();

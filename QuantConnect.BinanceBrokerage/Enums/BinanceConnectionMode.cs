@@ -35,10 +35,10 @@ namespace QuantConnect.Brokerages.Binance.Enums
         WsApiSignature,
 
         /// <summary>
-        /// Cross-Margin account:
-        /// a listen key is obtained via REST then delivered to the stream as a
-        /// <see cref="Messages.SubscribeListenToken"/> message on open;
-        /// keep-alive re-creates the token every 23.5 hours.
+        /// Cross-Margin account (Margin User Data Stream v2):
+        /// a listen key is obtained via <c>/sapi/v2/margin/listen-key</c> and appended to
+        /// <c>wss://fstream.binance.com/private/ws/&lt;listenKey&gt;</c>;
+        /// keep-alive ping sent every 30 minutes.
         /// </summary>
         CrossMarginToken,
     }

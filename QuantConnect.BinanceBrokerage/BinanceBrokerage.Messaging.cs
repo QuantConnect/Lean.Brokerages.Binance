@@ -20,9 +20,12 @@ using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
 using QuantConnect.Securities;
 using System;
+using System.Collections.Generic;
 using Newtonsoft.Json.Linq;
 using QuantConnect.Data;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using QuantConnect.Brokerages.Binance.Extensions;
 using QuantConnect.Brokerages.Binance.Enums;
 
@@ -31,6 +34,8 @@ namespace QuantConnect.Brokerages.Binance
     public partial class BinanceBrokerage
     {
         private IDataAggregator _aggregator;
+        // Accessed exclusively from OnUserMessage, which BrokerageConcurrentMessageHandler serializes
+        private readonly Dictionary<PendingOrderKey, Queue<(ExecutionAction Action, Execution Execution)>> _pendingExternalOrders = new();
 
         /// <summary>
         /// Locking object for the Ticks list in the data queue handler
@@ -39,6 +44,37 @@ namespace QuantConnect.Brokerages.Binance
 
         private void OnUserMessage(WebSocketMessage webSocketMessage)
         {
+            if (webSocketMessage.Data is ExternalOrderVerificationResult verificationResult)
+            {
+                if (!_pendingExternalOrders.Remove(verificationResult.Key, out var pendingEvents) ||
+                    !verificationResult.IsInAccountScope)
+                {
+                    return;
+                }
+
+                var admittedByVerification = false;
+                while (pendingEvents.TryDequeue(out var pending))
+                {
+                    switch (pending.Action)
+                    {
+                        case ExecutionAction.NewOrder:
+                            if (EmitNewBrokerageOrder(pending.Execution))
+                            {
+                                admittedByVerification = true;
+                            }
+                            break;
+                        case ExecutionAction.Cancel:
+                        case ExecutionAction.Fill:
+                            if (admittedByVerification)
+                            {
+                                OnFillOrder(pending.Execution);
+                            }
+                            break;
+                    }
+                }
+                return;
+            }
+
             var e = (WebSocketClientWrapper.TextMessage)webSocketMessage.Data;
 
             try
@@ -61,6 +97,26 @@ namespace QuantConnect.Brokerages.Binance
                 var objData = obj;
                 if (TryGetExecution(objData, out var execution, out var action))
                 {
+                    if (action != ExecutionAction.None &&
+                        !string.IsNullOrWhiteSpace(execution.Symbol) &&
+                        !string.IsNullOrWhiteSpace(execution.OrderId))
+                    {
+                        var pendingKey = new PendingOrderKey(execution.Symbol, execution.OrderId);
+                        if (_pendingExternalOrders.TryGetValue(pendingKey, out var pendingEvents))
+                        {
+                            if (GetLeanOrder(execution.AlgoOrderId, execution.Symbol) == null &&
+                                GetLeanOrder(execution.OrderId, execution.Symbol) == null)
+                            {
+                                pendingEvents.Enqueue((action, execution));
+                                return;
+                            }
+
+                            // Lean now tracks this exact (symbol, orderId) independently (e.g. imported via GetOpenOrders during startup):
+                            // drop pre-tracking buffered events without replaying them and process this report normally.
+                            _pendingExternalOrders.Remove(pendingKey);
+                        }
+                    }
+
                     switch (action)
                     {
                         case ExecutionAction.Cancel:
@@ -262,7 +318,7 @@ namespace QuantConnect.Brokerages.Binance
         {
             try
             {
-                var order = GetLeanOrder(data.AlgoOrderId) ?? GetLeanOrder(data.OrderId);
+                var order = GetLeanOrder(data.AlgoOrderId, data.Symbol) ?? GetLeanOrder(data.OrderId, data.Symbol);
                 if (order == null)
                 {
                     // not our order, nothing else to do here
@@ -319,17 +375,103 @@ namespace QuantConnect.Brokerages.Binance
         internal void OnNewBrokerageOrder(Execution execution)
         {
             // If Lean already tracks this order (placed via PlaceOrder), skip it
-            var existingOrder = GetLeanOrder(execution.AlgoOrderId) ?? GetLeanOrder(execution.OrderId);
+            var existingOrder = GetLeanOrder(execution.AlgoOrderId, execution.Symbol) ?? GetLeanOrder(execution.OrderId, execution.Symbol);
             if (existingOrder != null)
             {
                 return;
+            }
+
+            var apiClient = _apiClient;
+            if (apiClient?.RequiresExternalOrderScopeVerification != true)
+            {
+                EmitNewBrokerageOrder(execution);
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(execution.Symbol) || string.IsNullOrWhiteSpace(execution.OrderId))
+            {
+                _ = Task.Run(() => VerifyExternalOrderAsync(apiClient, execution.Symbol, execution.OrderId, pendingKey: null));
+                return;
+            }
+
+            var key = new PendingOrderKey(execution.Symbol, execution.OrderId);
+            if (_pendingExternalOrders.TryGetValue(key, out var pendingEvents))
+            {
+                pendingEvents.Enqueue((ExecutionAction.NewOrder, execution));
+                return;
+            }
+
+            var queue = new Queue<(ExecutionAction Action, Execution Execution)>();
+            queue.Enqueue((ExecutionAction.NewOrder, execution));
+            _pendingExternalOrders[key] = queue;
+
+            _ = Task.Run(() => VerifyExternalOrderAsync(apiClient, execution.Symbol, execution.OrderId, key));
+        }
+
+        private async Task VerifyExternalOrderAsync(
+            BinanceBaseRestApiClient apiClient,
+            string symbol,
+            string orderId,
+            PendingOrderKey? pendingKey)
+        {
+            CancellationToken cancellationToken;
+            try
+            {
+                cancellationToken = _externalOrderVerificationCts.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            var isInAccountScope = false;
+            try
+            {
+                isInAccountScope = await apiClient.IsOrderInAccountScopeAsync(symbol, orderId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, $"BinanceBrokerage.VerifyExternalOrderAsync(): Error verifying external order {orderId} ({symbol}).");
+            }
+
+            if (!pendingKey.HasValue || cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            try
+            {
+                _messageHandler?.HandleNewMessage(
+                    new WebSocketMessage(WebSocket, new ExternalOrderVerificationResult(pendingKey.Value, isInAccountScope)));
+            }
+            catch (ObjectDisposedException)
+            {
+                // Brokerage is disposing
+            }
+        }
+
+        private bool EmitNewBrokerageOrder(Execution execution)
+        {
+            var existingOrder = GetLeanOrder(execution.AlgoOrderId, execution.Symbol) ?? GetLeanOrder(execution.OrderId, execution.Symbol);
+            if (existingOrder != null)
+            {
+                return false;
             }
 
             var openOrder = execution.MapExecutionToOpenOrder();
             if (!TryCreateLeanOrder(openOrder, out var order))
             {
                 Log.Error($"BinanceBrokerage.OnNewBrokerageOrder(): unsupported order type '{execution.OrderType}' for order {execution.OrderId}");
-                return;
+                return false;
             }
 
             OnNewBrokerageOrderNotification(new NewBrokerageOrderNotificationEventArgs(order));
@@ -341,17 +483,75 @@ namespace QuantConnect.Brokerages.Binance
                     Time.UnixMillisecondTimeStampToDateTime(execution.TransactionTime),
                     OrderFee.Zero, "Order was submitted outside Lean")
                 { Status = OrderStatus.Submitted });
+                return true;
             }
+
+            return false;
         }
 
-        internal virtual Orders.Order GetLeanOrder(string brokerageOrderId)
+        internal virtual Orders.Order GetLeanOrder(string brokerageOrderId, string brokerageSymbol = null)
         {
             // Binance may send "0" as the order id for algo orders
             if (string.IsNullOrEmpty(brokerageOrderId) || brokerageOrderId.Equals("0", StringComparison.InvariantCultureIgnoreCase))
             {
                 return null;
             }
-            return _algorithm.Transactions.GetOrdersByBrokerageId(brokerageOrderId)?.SingleOrDefault();
+
+            var orders = _algorithm.Transactions.GetOrdersByBrokerageId(brokerageOrderId);
+            if (orders == null || orders.Count == 0)
+            {
+                return null;
+            }
+
+            if (string.IsNullOrEmpty(brokerageSymbol))
+            {
+                return orders.SingleOrDefault();
+            }
+
+            return orders.SingleOrDefault(order =>
+            {
+                if (order?.Symbol == null)
+                {
+                    return false;
+                }
+
+                var orderBrokerageSymbol = _symbolMapper != null && _symbolMapper.IsKnownLeanSymbol(order.Symbol)
+                    ? _symbolMapper.GetBrokerageSymbol(order.Symbol)
+                    : order.Symbol.Value;
+                return string.Equals(orderBrokerageSymbol, brokerageSymbol, StringComparison.OrdinalIgnoreCase);
+            });
+        }
+
+        private readonly struct PendingOrderKey : IEquatable<PendingOrderKey>
+        {
+            public string Symbol { get; }
+            public string OrderId { get; }
+
+            public PendingOrderKey(string symbol, string orderId)
+            {
+                Symbol = (symbol ?? string.Empty).ToUpperInvariant();
+                OrderId = orderId ?? string.Empty;
+            }
+
+            public bool Equals(PendingOrderKey other) =>
+                string.Equals(Symbol, other.Symbol, StringComparison.Ordinal) &&
+                string.Equals(OrderId, other.OrderId, StringComparison.Ordinal);
+
+            public override bool Equals(object obj) => obj is PendingOrderKey other && Equals(other);
+
+            public override int GetHashCode() => HashCode.Combine(Symbol, OrderId);
+        }
+
+        private sealed class ExternalOrderVerificationResult : WebSocketClientWrapper.MessageData
+        {
+            public PendingOrderKey Key { get; }
+            public bool IsInAccountScope { get; }
+
+            public ExternalOrderVerificationResult(PendingOrderKey key, bool isInAccountScope)
+            {
+                Key = key;
+                IsInAccountScope = isInAccountScope;
+            }
         }
     }
 }

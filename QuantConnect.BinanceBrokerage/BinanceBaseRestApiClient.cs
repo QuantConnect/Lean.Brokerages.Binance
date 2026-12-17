@@ -25,12 +25,16 @@ using QuantConnect.Util;
 using RestSharp;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Order = QuantConnect.Orders.Order;
 
 namespace QuantConnect.Brokerages.Binance
@@ -40,9 +44,13 @@ namespace QuantConnect.Brokerages.Binance
     /// </summary>
     public abstract class BinanceBaseRestApiClient : IDisposable
     {
+        // Keyed by RateGate instance so all clients sharing a gate (e.g. pre-session history and margin trading) share one budget
+        private static readonly ConditionalWeakTable<RateGate, RateGateBudget> _rateGateBudgets = new();
         private readonly ISecurityProvider _securityProvider;
         private readonly IRestClient _restClient;
+        private readonly Lazy<HttpClient> _boundedHttpClient = new(() => new HttpClient { Timeout = Timeout.InfiniteTimeSpan });
         private readonly object _listenKeyLocker = new();
+        private readonly RateGateBudget _rateBudget;
 
         /// <summary>
         /// The rate limiter used to control the frequency of REST API requests.
@@ -77,6 +85,11 @@ namespace QuantConnect.Brokerages.Binance
         /// The user data stream endpoint
         /// </summary>
         protected virtual string UserDataStreamEndpoint => $"{WsPrefix}/userDataStream";
+
+        /// <summary>
+        /// Indicates whether PUT/DELETE user data stream session requests include the listen key in the form body.
+        /// </summary>
+        private protected virtual bool IncludeListenKeyInSessionRequests => true;
 
         /// <summary>
         /// Ticker Price Change Statistics Endpoint
@@ -141,6 +154,7 @@ namespace QuantConnect.Brokerages.Binance
             ApiKey = apiKey;
             ApiSecret = apiSecret;
             _restRateLimiter = restRateLimiter;
+            _rateBudget = restRateLimiter != null ? _rateGateBudgets.GetOrCreateValue(restRateLimiter) : null;
         }
 
         /// <summary>
@@ -676,19 +690,18 @@ namespace QuantConnect.Brokerages.Binance
         /// <returns></returns>
         public virtual bool SessionKeepAlive()
         {
-            if (string.IsNullOrEmpty(SessionId))
+            string sessionId;
+            lock (_listenKeyLocker)
+            {
+                sessionId = SessionId;
+            }
+
+            if (string.IsNullOrEmpty(sessionId))
             {
                 throw new Exception("BinanceBrokerage:UserStream. listenKey wasn't allocated or has been refused.");
             }
 
-            var ping = new RestRequest(UserDataStreamEndpoint, Method.PUT);
-            ping.AddHeader(KeyHeader, ApiKey);
-            ping.AddParameter(
-                "application/x-www-form-urlencoded",
-                Encoding.UTF8.GetBytes($"listenKey={SessionId}"),
-                ParameterType.RequestBody
-            );
-
+            var ping = CreateSessionRequest(Method.PUT, sessionId);
             var pong = ExecuteRestRequest(ping);
             return pong.StatusCode == HttpStatusCode.OK;
         }
@@ -698,21 +711,54 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public virtual void StopSession()
         {
-            if (!string.IsNullOrEmpty(SessionId))
+            string sessionId;
+            lock (_listenKeyLocker)
             {
-                var request = new RestRequest(UserDataStreamEndpoint, Method.DELETE);
-                request.AddHeader(KeyHeader, ApiKey);
-                request.AddParameter(
-                    "application/x-www-form-urlencoded",
-                    Encoding.UTF8.GetBytes($"listenKey={SessionId}"),
-                    ParameterType.RequestBody
-                );
+                sessionId = SessionId;
+            }
+
+            if (!string.IsNullOrEmpty(sessionId))
+            {
+                var request = CreateSessionRequest(Method.DELETE, sessionId);
                 if (ExecuteRestRequest(request).StatusCode == HttpStatusCode.OK)
                 {
-                    SessionId = null;
+                    lock (_listenKeyLocker)
+                    {
+                        if (SessionId == sessionId)
+                        {
+                            SessionId = null;
+                        }
+                    }
                 }
             }
         }
+
+        private RestRequest CreateSessionRequest(Method method, string sessionId)
+        {
+            var request = new RestRequest(UserDataStreamEndpoint, method);
+            request.AddHeader(KeyHeader, ApiKey);
+            if (IncludeListenKeyInSessionRequests)
+            {
+                request.AddParameter(
+                    "application/x-www-form-urlencoded",
+                    Encoding.UTF8.GetBytes($"listenKey={sessionId}"),
+                    ParameterType.RequestBody
+                );
+            }
+            return request;
+        }
+
+        /// <summary>
+        /// Indicates whether untracked external orders on the user data stream require REST verification
+        /// to confirm they belong to this REST client's account scope.
+        /// </summary>
+        internal virtual bool RequiresExternalOrderScopeVerification => false;
+
+        /// <summary>
+        /// Verifies whether an untracked external order belongs to this REST client's account scope.
+        /// </summary>
+        internal virtual Task<bool> IsOrderInAccountScopeAsync(string symbol, string orderId, CancellationToken cancellationToken = default)
+            => Task.FromResult(true);
 
         /// <summary>
         /// Provides the current tickers price
@@ -746,18 +792,18 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             var content = JObject.Parse(response.Content);
-            lock (_listenKeyLocker)
-            {
-                // BinanceCrossMargin use 'token' instead of 'listenKey' for the session id
-                SessionId = content.Value<string>("listenKey") ?? content.Value<string>("token");
-            }
-
-            if (string.IsNullOrEmpty(SessionId))
+            var listenKey = content.Value<string>("listenKey");
+            if (string.IsNullOrEmpty(listenKey))
             {
                 throw new Exception($"BinanceBrokerage.StartSession: listenKey wasn't allocated or has been refused. Response content: {response.Content}");
             }
 
-            return SessionId;
+            lock (_listenKeyLocker)
+            {
+                SessionId = listenKey;
+            }
+
+            return listenKey;
         }
 
         /// <summary>
@@ -765,7 +811,18 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public void Dispose()
         {
+            try
+            {
+                _cancellationToken.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
             _cancellationToken.DisposeSafely();
+            if (_boundedHttpClient.IsValueCreated)
+            {
+                _boundedHttpClient.Value.DisposeSafely();
+            }
         }
 
         protected virtual string GetBaseDataEndpoint()
@@ -795,6 +852,183 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Executes a single signed GET request bounded by a total wall-clock <paramref name="timeout"/>
+        /// from rate-limiter acquisition through reading the final response byte, without HTTP 429 retry sleeps.
+        /// Reserves capacity in the shared REST rate limiter for trading requests so verification bursts cannot starve orders.
+        /// </summary>
+        private protected async Task<(HttpStatusCode StatusCode, string ReasonPhrase, string Content)> ExecuteBoundedGetWithSignatureAsync(
+            string endpoint,
+            IDictionary<string, object> parameters,
+            TimeSpan timeout,
+            CancellationToken cancellationToken = default)
+        {
+            if (timeout <= TimeSpan.Zero)
+            {
+                throw new TimeoutException("Lookup timeout must be positive.");
+            }
+
+            CancellationToken clientToken;
+            try
+            {
+                clientToken = _cancellationToken.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new OperationCanceledException();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            clientToken.ThrowIfCancellationRequested();
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(clientToken, cancellationToken);
+            linkedCts.CancelAfter(timeout);
+
+            var stopwatch = Stopwatch.StartNew();
+            if (_restRateLimiter != null)
+            {
+                var totalLimit = _restRateLimiter.Occurrences;
+                var windowMs = _restRateLimiter.TimeUnitMilliseconds;
+                // Cap background verification at 25% of the window and always keep at least 50% reserved for trading requests
+                var maxLookupPermits = totalLimit <= 1 ? 1 : Math.Max(1, totalLimit / 4);
+                var tradingReserve = totalLimit <= 1 ? 0 : Math.Max(1, totalLimit / 2);
+                var maxTotalForLookup = totalLimit - tradingReserve;
+
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    clientToken.ThrowIfCancellationRequested();
+
+                    var remaining = timeout - stopwatch.Elapsed;
+                    if (remaining <= TimeSpan.Zero)
+                    {
+                        throw new TimeoutException($"Lookup timed out after {timeout.TotalMilliseconds:0}ms.");
+                    }
+
+                    long waitMs;
+                    lock (_rateBudget.SyncRoot)
+                    {
+                        var now = Environment.TickCount64;
+                        PruneExpiredPermits(_rateBudget.RestPermitExitTimes, now);
+                        PruneExpiredPermits(_rateBudget.ExternalLookupPermitExitTimes, now);
+
+                        if (_rateBudget.ExternalLookupPermitExitTimes.Count < maxLookupPermits &&
+                            _rateBudget.RestPermitExitTimes.Count < maxTotalForLookup)
+                        {
+                            bool acquired;
+                            try
+                            {
+                                acquired = _restRateLimiter.WaitToProceed(TimeSpan.Zero);
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                                throw new OperationCanceledException();
+                            }
+
+                            if (!acquired)
+                            {
+                                throw new TimeoutException("REST rate limiter has no immediate capacity for external order verification.");
+                            }
+
+                            var exitTime = now + windowMs;
+                            _rateBudget.RestPermitExitTimes.Enqueue(exitTime);
+                            _rateBudget.ExternalLookupPermitExitTimes.Enqueue(exitTime);
+                            break;
+                        }
+
+                        var nextEligibleTime = now;
+                        if (_rateBudget.ExternalLookupPermitExitTimes.Count >= maxLookupPermits &&
+                            _rateBudget.ExternalLookupPermitExitTimes.TryPeek(out var lookupExpiry))
+                        {
+                            nextEligibleTime = Math.Max(nextEligibleTime, lookupExpiry);
+                        }
+                        if (_rateBudget.RestPermitExitTimes.Count >= maxTotalForLookup &&
+                            _rateBudget.RestPermitExitTimes.TryPeek(out var restExpiry))
+                        {
+                            nextEligibleTime = Math.Max(nextEligibleTime, restExpiry);
+                        }
+
+                        waitMs = Math.Max(1, nextEligibleTime - now);
+                    }
+
+                    if (waitMs >= remaining.TotalMilliseconds)
+                    {
+                        throw new TimeoutException("External order verification rate budget exhausted within lookup timeout.");
+                    }
+
+                    try
+                    {
+                        await Task.Delay((int)Math.Min(waitMs, int.MaxValue), linkedCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (clientToken.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+                    {
+                        throw new OperationCanceledException();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw new TimeoutException($"Lookup timed out after {timeout.TotalMilliseconds:0}ms.");
+                    }
+                }
+            }
+
+            var baseUrl = _restClient.BaseUrl?.ToString();
+            if (string.IsNullOrWhiteSpace(baseUrl))
+            {
+                throw new InvalidOperationException("REST base URL is not configured.");
+            }
+
+            parameters.Remove("signature");
+            parameters["timestamp"] = GetNonce();
+            var queryString = string.Join("&", parameters.Select(pair =>
+                $"{Uri.EscapeDataString(pair.Key)}={Uri.EscapeDataString(pair.Value?.ToString() ?? string.Empty)}"));
+            var signature = AuthenticationToken(queryString);
+            var requestUri = new Uri(
+                new Uri($"{baseUrl.TrimEnd('/')}/"),
+                $"{endpoint.TrimStart('/')}?{queryString}&signature={Uri.EscapeDataString(signature)}");
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
+            request.Headers.TryAddWithoutValidation(KeyHeader, ApiKey);
+
+            try
+            {
+                using var response = await _boundedHttpClient.Value
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token)
+                    .ConfigureAwait(false);
+                var content = await response.Content.ReadAsStringAsync(linkedCts.Token).ConfigureAwait(false);
+                return (response.StatusCode, response.ReasonPhrase, content);
+            }
+            catch (Exception) when (clientToken.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException();
+            }
+            catch (Exception) when (linkedCts.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Lookup timed out after {timeout.TotalMilliseconds:0}ms.");
+            }
+        }
+
+        private static void PruneExpiredPermits(Queue<long> exitTimes, long now)
+        {
+            while (exitTimes.TryPeek(out var exitTime) && exitTime <= now)
+            {
+                exitTimes.Dequeue();
+            }
+        }
+
+        private void RecordRestPermitLocked()
+        {
+            var permitNow = Environment.TickCount64;
+            PruneExpiredPermits(_rateBudget.RestPermitExitTimes, permitNow);
+            _rateBudget.RestPermitExitTimes.Enqueue(permitNow + _restRateLimiter.TimeUnitMilliseconds);
+        }
+
+        private sealed class RateGateBudget
+        {
+            public object SyncRoot { get; } = new();
+            public Queue<long> RestPermitExitTimes { get; } = new();
+            public Queue<long> ExternalLookupPermitExitTimes { get; } = new();
+        }
+
+        /// <summary>
         /// Executes a REST request internally with optional signature authentication.
         /// Handles rate limiting and retries failed requests due to HTTP 429 responses.
         /// </summary>
@@ -810,12 +1044,27 @@ namespace QuantConnect.Brokerages.Binance
 
             do
             {
-                if (!_restRateLimiter.WaitToProceed(TimeSpan.Zero))
+                bool acquiredImmediately;
+                lock (_rateBudget.SyncRoot)
+                {
+                    acquiredImmediately = _restRateLimiter.WaitToProceed(TimeSpan.Zero);
+                    if (acquiredImmediately)
+                    {
+                        RecordRestPermitLocked();
+                    }
+                }
+
+                if (!acquiredImmediately)
                 {
                     Log.Trace("Brokerage.OnMessage(): " + new BrokerageMessageEvent(BrokerageMessageType.Warning, "RateLimit",
                         "The API request has been rate limited. To avoid this message, please reduce the frequency of API calls."));
 
                     _restRateLimiter.WaitToProceed();
+
+                    lock (_rateBudget.SyncRoot)
+                    {
+                        RecordRestPermitLocked();
+                    }
                 }
 
                 if (useSignature)

@@ -444,7 +444,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 _trackedIds[brokerageId] = status;
 
             /// <inheritdoc/>
-            internal override Orders.Order GetLeanOrder(string brokerageOrderId)
+            internal override Orders.Order GetLeanOrder(string brokerageOrderId, string brokerageSymbol = null)
             {
                 if (!string.IsNullOrEmpty(brokerageOrderId)
                     && !brokerageOrderId.Equals("0", StringComparison.OrdinalIgnoreCase)
