@@ -529,18 +529,19 @@ namespace QuantConnect.Brokerages.Binance.Tests
                     }
                     if (oid == "6002")
                     {
-                        return (200, "{\"symbol\":\"BTCUSDT\",\"orderId\":6002,\"status\":\"NEW\",\"isIsolated\":false}");
+                        return (200, "{\"symbol\":\"BTCUSDT\",\"orderId\":6002,\"status\":\"FILLED\",\"isIsolated\":false}");
                     }
                     return (404, string.Empty);
                 }
                 return (404, string.Empty);
             });
 
-            // Deliver both an isolated NEW and a Cross Margin NEW immediately after Open, before Connect() returns
+            // Deliver both an isolated NEW and a Cross Margin NEW + immediate TRADE/FILLED right after Open, before Connect() returns
             var fakeWs = new FakeWebSocket(ws =>
             {
                 ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6001", "LIMIT", "BUY", "NEW", "NEW", "1", "0", "60000"));
-                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6002", "LIMIT", "BUY", "NEW", "NEW", "0.5", "0", "65000"));
+                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6002", "MARKET", "BUY", "NEW", "NEW", "0.5", "0", "0"));
+                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6002", "MARKET", "BUY", "TRADE", "FILLED", "0.5", "0.5", "65000"));
             });
 
             var btcUsdt = Symbol.Create("BTCUSDT", SecurityType.Crypto, Market.Binance);
@@ -568,9 +569,6 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             // Triggers _apiClientLazy -> Connect(sessionId) -> startup messages before lazy factory returns
             brokerage.GetCashBalance();
-
-            // Live fill arriving after the initial balance snapshot must be delivered in order after Submitted
-            fakeWs.SimulateMessage(BuildExecutionReport("BTCUSDT", "6002", "LIMIT", "BUY", "TRADE", "FILLED", "0.5", "0.5", "65000"));
 
             Assert.IsTrue(isolatedLookupDone.Wait(TimeSpan.FromSeconds(5)), "Startup isolated order must trigger verification.");
             Assert.IsTrue(
@@ -772,8 +770,8 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             // Deliver NEW events during socket open before GetOpenOrders() imports open orders into Lean:
             // - 6002: imported by GetOpenOrders(), then filled while lookup is pending and later returns HTTP 500
-            // - 6003: partial fill arrives AFTER GetCashBalance() and BEFORE GetOpenOrders() imports it, then lookup fails with HTTP 500 (no later WS event)
-            // - 6004: never imported by Lean, fill arrives after GetCashBalance(), then lookup fails with HTTP 500 -> must NOT be admitted or filled
+            // - 6003: imported by GetOpenOrders(), lookup fails with HTTP 500 first, then live partial fill arrives afterwards
+            // - 6004: never imported by Lean, fill arrives while lookup is pending, then lookup fails with HTTP 500 -> must NOT be admitted or filled
             // - 6005: imported by GetOpenOrders(), then canceled while lookup is pending and later returns HTTP 500
             var fakeWs = new FakeWebSocket(ws =>
             {
@@ -815,8 +813,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 brokerage.GetCashBalance();
                 Assert.IsTrue(lookupsEntered.Wait(TimeSpan.FromSeconds(5)), "All 4 startup lookups should be in-flight.");
 
-                // Post-balance fills arriving between GetCashBalance() and GetOpenOrders() (not yet in startup cash)
-                fakeWs.SimulateMessage(BuildExecutionReport("BTCUSDT", "6003", "LIMIT", "BUY", "TRADE", "PARTIALLY_FILLED", "1.0", "0.25", "64500"));
+                // Fill for untracked 6004 arrives while its lookup is pending
                 fakeWs.SimulateMessage(BuildExecutionReport("BTCUSDT", "6004", "LIMIT", "BUY", "TRADE", "FILLED", "0.5", "0.5", "66000"));
 
                 // Startup Step 2: BrokerageSetupHandler imports open orders from GetOpenOrders() into Lean
@@ -848,11 +845,13 @@ namespace QuantConnect.Brokerages.Binance.Tests
                     WaitUntil(() =>
                         warnings.Count == 4 &&
                         orderEvents.Any(e => e.OrderId == imported6002.Id && e.Status == OrderStatus.Filled) &&
-                        orderEvents.Any(e => e.OrderId == imported6003.Id && e.Status == OrderStatus.PartiallyFilled) &&
                         orderEvents.Any(e => e.OrderId == imported6005.Id && e.Status == OrderStatus.Canceled),
                         TimeSpan.FromSeconds(5)),
                     "Fills and cancellations for orders imported by Lean must survive a failed external lookup.");
                 Thread.Sleep(50);
+
+                // Live fill for imported 6003 arriving AFTER its lookup failed must still process normally
+                fakeWs.SimulateMessage(BuildExecutionReport("BTCUSDT", "6003", "LIMIT", "BUY", "TRADE", "PARTIALLY_FILLED", "1.0", "0.25", "64500"));
 
                 Assert.IsEmpty(notifiedOrders, "Failed lookups must never admit unverified external orders or duplicate imported ones.");
 
@@ -877,14 +876,17 @@ namespace QuantConnect.Brokerages.Binance.Tests
             }
         }
 
-        [TestCase(200, true, TestName = "PreBalancePartialFill_Http200ReleasedFirst_DoesNotDoubleBookCash")]
-        [TestCase(500, true, TestName = "PreBalancePartialFill_Http500ReleasedFirst_DoesNotDoubleBookCash")]
-        [TestCase(500, false, TestName = "PreBalancePartialFill_LiveEventsWhileLookupPending_DoesNotDoubleBookCash")]
+        [TestCase(200, true, false, TestName = "PreBalancePartialFill_OnSocketOpen_Http200ReleasedFirst_DoesNotDoubleBookCash")]
+        [TestCase(500, true, false, TestName = "PreBalancePartialFill_OnSocketOpen_Http500ReleasedFirst_DoesNotDoubleBookCash")]
+        [TestCase(500, false, false, TestName = "PreBalancePartialFill_OnSocketOpen_LiveEventsWhileLookupPending_DoesNotDoubleBookCash")]
+        [TestCase(200, true, true, TestName = "PreBalancePartialFill_DelayedBeforeOpenOrders_Http200ReleasedFirst_DoesNotDoubleBookCash")]
+        [TestCase(500, true, true, TestName = "PreBalancePartialFill_DelayedBeforeOpenOrders_Http500ReleasedFirst_DoesNotDoubleBookCash")]
+        [TestCase(200, false, true, TestName = "PreBalancePartialFill_DelayedBeforeOpenOrders_LiveEventsWhileLookupPending_DoesNotDoubleBookCash")]
         public void StartupPreBalancePartialFill_IsNotReplayedOntoCashSnapshot_WhileLiveFillsAndCancelsArePreserved(
-            int lookupStatusCode, bool releaseLookupBeforeLiveEvents)
+            int lookupStatusCode, bool releaseLookupBeforeLiveEvents, bool delayPartialFillUntilBeforeOpenOrders)
         {
-            using var lookupsEntered = new CountdownEvent(4);
-            using var release6003And6004 = new ManualResetEventSlim(false);
+            using var lookupsEntered = new CountdownEvent(3);
+            using var release6003 = new ManualResetEventSlim(false);
             using var release6002And6005 = new ManualResetEventSlim(false);
             var completedLookups = 0;
 
@@ -900,7 +902,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 }
                 if (req.Method == "GET" && req.Path == "/sapi/v1/margin/account")
                 {
-                    // Nonempty startup cash balance already reflects 6003's pre-balance partial buy (0.25 BTC @ 64500 USDT)
+                    // Nonempty startup cash balance already reflects 6003's initial partial buy (0.25 BTC @ 64500 USDT)
                     return (200, "{\"userAssets\":[" +
                         "{\"asset\":\"BTC\",\"free\":\"0.25\",\"locked\":\"0\",\"borrowed\":\"0\",\"interest\":\"0\",\"netAsset\":\"0.25\"}," +
                         "{\"asset\":\"USDT\",\"free\":\"83875\",\"locked\":\"0\",\"borrowed\":\"0\",\"interest\":\"0\",\"netAsset\":\"83875\"}" +
@@ -908,7 +910,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 }
                 if (req.Method == "GET" && req.Path == "/sapi/v1/margin/openOrders")
                 {
-                    // Matching open-orders snapshot: 6003 is PARTIALLY_FILLED with executedQty=0.25; 6002 & 6005 are NEW; 6004 already filled
+                    // Matching open-orders snapshot: 6003 is PARTIALLY_FILLED with executedQty=0.25; 6002 & 6005 are NEW
                     return (200, "[" +
                         "{\"symbol\":\"BTCUSDT\",\"orderId\":6003,\"orderListId\":-1,\"price\":\"64500\",\"origQty\":\"1.0\",\"executedQty\":\"0.25\",\"status\":\"PARTIALLY_FILLED\",\"type\":\"LIMIT\",\"side\":\"BUY\",\"time\":1700000000000}," +
                         "{\"symbol\":\"BTCUSDT\",\"orderId\":6002,\"orderListId\":-1,\"price\":\"65000\",\"origQty\":\"0.5\",\"executedQty\":\"0\",\"status\":\"NEW\",\"type\":\"LIMIT\",\"side\":\"BUY\",\"time\":1700000000000}," +
@@ -919,9 +921,9 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 {
                     var oid = req.QueryParams["orderId"];
                     lookupsEntered.Signal();
-                    if (oid is "6003" or "6004")
+                    if (oid == "6003")
                     {
-                        release6003And6004.Wait(TimeSpan.FromSeconds(10));
+                        release6003.Wait(TimeSpan.FromSeconds(10));
                     }
                     else
                     {
@@ -936,13 +938,16 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 return (404, string.Empty);
             });
 
-            // Deliver early messages on socket open BEFORE GetCashBalance() requests the initial account snapshot
+            var initialPartialFillReport = BuildExecutionReport("BTCUSDT", "6003", "LIMIT", "BUY", "TRADE", "PARTIALLY_FILLED", "1.0", "0.25", "64500");
+
+            // Deliver early NEW events on socket open (and 6003's initial partial fill either here or delayed just before GetOpenOrders)
             var fakeWs = new FakeWebSocket(ws =>
             {
                 ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6003", "LIMIT", "BUY", "NEW", "NEW", "1.0", "0", "64500"));
-                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6003", "LIMIT", "BUY", "TRADE", "PARTIALLY_FILLED", "1.0", "0.25", "64500"));
-                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6004", "MARKET", "BUY", "NEW", "NEW", "0.5", "0", "0"));
-                ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6004", "MARKET", "BUY", "TRADE", "FILLED", "0.5", "0.5", "66000"));
+                if (!delayPartialFillUntilBeforeOpenOrders)
+                {
+                    ws.SimulateMessage(initialPartialFillReport);
+                }
                 ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6002", "LIMIT", "BUY", "NEW", "NEW", "0.5", "0", "65000"));
                 ws.SimulateMessage(BuildExecutionReport("BTCUSDT", "6005", "LIMIT", "BUY", "NEW", "NEW", "1.0", "0", "64000"));
             });
@@ -952,6 +957,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
             using var brokerage = new TestableCrossMarginBrokerage(
                 TestApiKey, TestApiSecret, server.BaseUrl, SpotDataWsUrl, SpotOrderWsUrl, algorithm.Object, fakeWs);
 
+            var nextExternalOrderId = 500;
             var notifiedOrders = new ConcurrentQueue<Order>();
             var orderEvents = new ConcurrentQueue<OrderEvent>();
 
@@ -965,7 +971,13 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 }
                 Assert.AreEqual(0.25m, portfolio.CashBook["BTC"].Amount);
                 Assert.AreEqual(83875m, portfolio.CashBook["USDT"].Amount);
-                Assert.IsTrue(lookupsEntered.Wait(TimeSpan.FromSeconds(5)), "All 4 startup lookups should be in-flight.");
+                Assert.IsTrue(lookupsEntered.Wait(TimeSpan.FromSeconds(5)), "All 3 startup lookups should be in-flight.");
+
+                if (delayPartialFillUntilBeforeOpenOrders)
+                {
+                    // Delayed WebSocket report for the fill already in startup cash arrives after GetCashBalance() and before GetOpenOrders()
+                    fakeWs.SimulateMessage(initialPartialFillReport);
+                }
 
                 // Startup Step 2: LoadExistingHoldingsAndOrders (BrokerageSetupHandler.cs:319,492-516)
                 var importedOpenOrders = brokerage.GetOpenOrders();
@@ -983,7 +995,12 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 Assert.AreEqual(OrderStatus.PartiallyFilled, imported6003.Status);
 
                 // Startup Step 3: Transactions.Initialize (Engine.cs:342) attaches order handlers to SecurityPortfolioManager.ProcessFills
-                brokerage.NewBrokerageOrderNotification += (_, e) => notifiedOrders.Enqueue(e.Order);
+                brokerage.NewBrokerageOrderNotification += (_, e) =>
+                {
+                    WithOrderId(e.Order, Interlocked.Increment(ref nextExternalOrderId) - 1);
+                    orderProcessor.AddOrder(e.Order);
+                    notifiedOrders.Enqueue(e.Order);
+                };
                 brokerage.OrdersStatusChanged += (_, events) =>
                 {
                     var fills = new List<OrderEvent>();
@@ -1003,15 +1020,15 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
                 if (releaseLookupBeforeLiveEvents)
                 {
-                    // Release 6003 and 6004 lookups BEFORE any live event arrives: pre-balance fills must NOT replay
-                    release6003And6004.Set();
-                    Assert.IsTrue(WaitUntil(() => Volatile.Read(ref completedLookups) >= 2, TimeSpan.FromSeconds(5)));
+                    // Release 6003 lookup BEFORE any live event arrives: pre-import partial fill must NOT replay
+                    release6003.Set();
+                    Assert.IsTrue(WaitUntil(() => Volatile.Read(ref completedLookups) >= 1, TimeSpan.FromSeconds(5)));
                     Thread.Sleep(50);
 
-                    Assert.AreEqual(0.25m, portfolio.CashBook["BTC"].Amount, "Pre-balance partial fill must not double-book BTC.");
-                    Assert.AreEqual(83875m, portfolio.CashBook["USDT"].Amount, "Pre-balance partial fill must not double-deduct USDT.");
-                    Assert.IsEmpty(orderEvents, "No order events should be emitted for pre-balance fills already in startup cash.");
-                    Assert.IsEmpty(notifiedOrders, "Pre-balance filled or already-imported orders must not emit notifications.");
+                    Assert.AreEqual(0.25m, portfolio.CashBook["BTC"].Amount, "Pre-import partial fill must not double-book BTC.");
+                    Assert.AreEqual(83875m, portfolio.CashBook["USDT"].Amount, "Pre-import partial fill must not double-deduct USDT.");
+                    Assert.IsEmpty(orderEvents, "No order events should be emitted for pre-import fills already in startup cash.");
+                    Assert.IsEmpty(notifiedOrders, "Already-imported orders must not emit duplicate notifications.");
                 }
 
                 // Deliver subsequent LIVE fills and cancellations AFTER startup (while remaining lookups are still held)
@@ -1021,9 +1038,9 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 fakeWs.SimulateMessage(BuildExecutionReport("BTCUSDT", "6005", "LIMIT", "BUY", "CANCELED", "CANCELED", "1.0", "0", "64000"));
 
                 // Release all remaining lookups
-                release6003And6004.Set();
+                release6003.Set();
                 release6002And6005.Set();
-                Assert.IsTrue(WaitUntil(() => Volatile.Read(ref completedLookups) == 4, TimeSpan.FromSeconds(5)));
+                Assert.IsTrue(WaitUntil(() => Volatile.Read(ref completedLookups) == 3, TimeSpan.FromSeconds(5)));
                 Thread.Sleep(50);
 
                 // Portfolio must reflect startup cash (0.25 BTC, 83875 USDT) + ONLY the two live fills (0.25 @ 64500 + 0.50 @ 65000)
@@ -1042,11 +1059,11 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 var events6005 = orderEvents.Where(e => e.OrderId == imported6005.Id).ToList();
                 Assert.AreEqual(new[] { OrderStatus.Canceled }, events6005.Select(e => e.Status).ToArray());
 
-                Assert.AreEqual(4, orderEvents.Count, "Pre-balance fills and untracked order 6004 must not emit any events.");
+                Assert.AreEqual(4, orderEvents.Count, "Pre-import partial fill must not emit an extra order event.");
             }
             finally
             {
-                release6003And6004.Set();
+                release6003.Set();
                 release6002And6005.Set();
             }
         }

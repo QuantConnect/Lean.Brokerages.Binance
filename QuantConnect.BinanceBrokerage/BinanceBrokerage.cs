@@ -66,7 +66,6 @@ namespace QuantConnect.Brokerages.Binance
         private Lazy<BinanceBaseRestApiClient> _apiClientLazy;
         private volatile BinanceBaseRestApiClient _apiClient;
         private readonly CancellationTokenSource _externalOrderVerificationCts = new();
-        private int _initialCashBalanceRequested;
 
         private BrokerageConcurrentMessageHandler<WebSocketMessage> _messageHandler;
         private Dictionary<TickType, DataQueueHandlerSubscriptionManager> SubscriptionManagers { get; set; }
@@ -222,19 +221,7 @@ namespace QuantConnect.Brokerages.Binance
         /// <returns></returns>
         public override List<CashAmount> GetCashBalance()
         {
-            var apiClient = ApiClient;
-            var isInitialCashBalance = Interlocked.CompareExchange(ref _initialCashBalanceRequested, 1, 0) == 0;
-            if (isInitialCashBalance)
-            {
-                DiscardPendingPreBalanceFills();
-            }
-
-            var balances = apiClient.GetCashBalance();
-            if (isInitialCashBalance)
-            {
-                DiscardPendingPreBalanceFills();
-            }
-
+            var balances = ApiClient.GetCashBalance();
             if (balances == null || !balances.Any())
                 return new List<CashAmount>();
 

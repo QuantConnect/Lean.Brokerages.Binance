@@ -46,12 +46,32 @@ namespace QuantConnect.Brokerages.Binance
         {
             if (webSocketMessage.Data is ExternalOrderVerificationResult verificationResult)
             {
-                if (!_pendingExternalOrders.Remove(verificationResult.Key, out var pendingEvents))
+                if (!_pendingExternalOrders.Remove(verificationResult.Key, out var pendingEvents) ||
+                    !verificationResult.IsInAccountScope)
                 {
                     return;
                 }
 
-                ReplayPendingEvents(pendingEvents, verificationResult.IsInAccountScope);
+                var admittedByVerification = false;
+                while (pendingEvents.TryDequeue(out var pending))
+                {
+                    switch (pending.Action)
+                    {
+                        case ExecutionAction.NewOrder:
+                            if (EmitNewBrokerageOrder(pending.Execution))
+                            {
+                                admittedByVerification = true;
+                            }
+                            break;
+                        case ExecutionAction.Cancel:
+                        case ExecutionAction.Fill:
+                            if (admittedByVerification)
+                            {
+                                OnFillOrder(pending.Execution);
+                            }
+                            break;
+                    }
+                }
                 return;
             }
 
@@ -91,10 +111,9 @@ namespace QuantConnect.Brokerages.Binance
                                 return;
                             }
 
-                            // Lean now tracks this exact (symbol, orderId) (e.g. imported via GetOpenOrders during startup):
-                            // flush queued fills/cancels in order without admitting unverified external orders.
+                            // Lean now tracks this exact (symbol, orderId) independently (e.g. imported via GetOpenOrders during startup):
+                            // drop pre-tracking buffered events without replaying them and process this report normally.
                             _pendingExternalOrders.Remove(pendingKey);
-                            ReplayPendingEvents(pendingEvents, allowExternalNewOrder: false);
                         }
                     }
 
@@ -115,82 +134,6 @@ namespace QuantConnect.Brokerages.Binance
             {
                 OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Error, -1, $"Parsing wss message failed. Data: {e.Message} Exception: {exception}"));
                 throw;
-            }
-        }
-
-        private void DiscardPendingPreBalanceFills()
-        {
-            // Fills received before or during the initial GetCashBalance() snapshot are already reflected
-            // in startup cash; drop them from pending verification queues so later replay cannot double-book them.
-            _messageHandler?.WithLockedStream(() =>
-            {
-                if (_pendingExternalOrders.Count == 0)
-                {
-                    return;
-                }
-
-                List<PendingOrderKey> completedKeys = null;
-                foreach (var kvp in _pendingExternalOrders)
-                {
-                    var queue = kvp.Value;
-                    var count = queue.Count;
-                    var terminated = false;
-                    for (var i = 0; i < count; i++)
-                    {
-                        var item = queue.Dequeue();
-                        if (item.Action == ExecutionAction.NewOrder)
-                        {
-                            queue.Enqueue(item);
-                            continue;
-                        }
-
-                        if (item.Action == ExecutionAction.Cancel ||
-                            string.Equals(item.Execution.ExecutionType, "EXPIRED", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(item.Execution.OrderStatus, "FILLED", StringComparison.OrdinalIgnoreCase))
-                        {
-                            terminated = true;
-                        }
-                    }
-
-                    if (terminated || queue.Count == 0)
-                    {
-                        completedKeys ??= new List<PendingOrderKey>();
-                        completedKeys.Add(kvp.Key);
-                    }
-                }
-
-                if (completedKeys != null)
-                {
-                    foreach (var key in completedKeys)
-                    {
-                        _pendingExternalOrders.Remove(key);
-                    }
-                }
-            });
-        }
-
-        private void ReplayPendingEvents(Queue<(ExecutionAction Action, Execution Execution)> pendingEvents, bool allowExternalNewOrder)
-        {
-            while (pendingEvents.TryDequeue(out var pending))
-            {
-                switch (pending.Action)
-                {
-                    case ExecutionAction.NewOrder:
-                        if (allowExternalNewOrder)
-                        {
-                            EmitNewBrokerageOrder(pending.Execution);
-                        }
-                        break;
-                    case ExecutionAction.Cancel:
-                    case ExecutionAction.Fill:
-                        if (allowExternalNewOrder ||
-                            GetLeanOrder(pending.Execution.AlgoOrderId, pending.Execution.Symbol) != null ||
-                            GetLeanOrder(pending.Execution.OrderId, pending.Execution.Symbol) != null)
-                        {
-                            OnFillOrder(pending.Execution);
-                        }
-                        break;
-                }
             }
         }
 
@@ -516,19 +459,19 @@ namespace QuantConnect.Brokerages.Binance
             }
         }
 
-        private void EmitNewBrokerageOrder(Execution execution)
+        private bool EmitNewBrokerageOrder(Execution execution)
         {
             var existingOrder = GetLeanOrder(execution.AlgoOrderId, execution.Symbol) ?? GetLeanOrder(execution.OrderId, execution.Symbol);
             if (existingOrder != null)
             {
-                return;
+                return false;
             }
 
             var openOrder = execution.MapExecutionToOpenOrder();
             if (!TryCreateLeanOrder(openOrder, out var order))
             {
                 Log.Error($"BinanceBrokerage.OnNewBrokerageOrder(): unsupported order type '{execution.OrderType}' for order {execution.OrderId}");
-                return;
+                return false;
             }
 
             OnNewBrokerageOrderNotification(new NewBrokerageOrderNotificationEventArgs(order));
@@ -540,7 +483,10 @@ namespace QuantConnect.Brokerages.Binance
                     Time.UnixMillisecondTimeStampToDateTime(execution.TransactionTime),
                     OrderFee.Zero, "Order was submitted outside Lean")
                 { Status = OrderStatus.Submitted });
+                return true;
             }
+
+            return false;
         }
 
         internal virtual Orders.Order GetLeanOrder(string brokerageOrderId, string brokerageSymbol = null)
