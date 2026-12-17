@@ -64,6 +64,8 @@ namespace QuantConnect.Brokerages.Binance
         private Timer _keepAliveTimer;
         private Timer _reconnectTimer;
         private Lazy<BinanceBaseRestApiClient> _apiClientLazy;
+        private volatile BinanceBaseRestApiClient _apiClient;
+        private readonly CancellationTokenSource _externalOrderVerificationCts = new();
 
         private BrokerageConcurrentMessageHandler<WebSocketMessage> _messageHandler;
         private Dictionary<TickType, DataQueueHandlerSubscriptionManager> SubscriptionManagers { get; set; }
@@ -594,9 +596,21 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public override void Dispose()
         {
+            try
+            {
+                _externalOrderVerificationCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            _externalOrderVerificationCts.DisposeSafely();
             _keepAliveTimer.DisposeSafely();
             _reconnectTimer.DisposeSafely();
-            if (_apiClientLazy?.IsValueCreated == true)
+            if (_apiClient != null)
+            {
+                _apiClient.DisposeSafely();
+            }
+            else if (_apiClientLazy?.IsValueCreated == true)
             {
                 ApiClient.DisposeSafely();
             }
@@ -697,6 +711,8 @@ namespace QuantConnect.Brokerages.Binance
                         };
                     }
 
+                    // Publish before Connect so messages delivered during WebSocket startup can verify external orders
+                    _apiClient = apiClient;
                     Connect(sessionId);
 
                     return apiClient;
@@ -722,10 +738,7 @@ namespace QuantConnect.Brokerages.Binance
             WebSocket.Closed += (s, e) =>
             {
                 _keepAliveTimer.Stop();
-                if (_apiClientLazy?.IsValueCreated == true)
-                {
-                    ApiClient.StopSession();
-                }
+                _apiClient?.StopSession();
             };
 
             // A single connection to stream.binance.com is only valid for 24 hours; expect to be disconnected at the 24 hour mark

@@ -29,9 +29,11 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Order = QuantConnect.Orders.Order;
 
 namespace QuantConnect.Brokerages.Binance
@@ -43,6 +45,7 @@ namespace QuantConnect.Brokerages.Binance
     {
         private readonly ISecurityProvider _securityProvider;
         private readonly IRestClient _restClient;
+        private readonly Lazy<HttpClient> _boundedHttpClient = new(() => new HttpClient { Timeout = Timeout.InfiniteTimeSpan });
         private readonly object _listenKeyLocker = new();
 
         /// <summary>
@@ -741,9 +744,16 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
+        /// Indicates whether untracked external orders on the user data stream require REST verification
+        /// to confirm they belong to this REST client's account scope.
+        /// </summary>
+        internal virtual bool RequiresExternalOrderScopeVerification => false;
+
+        /// <summary>
         /// Verifies whether an untracked external order belongs to this REST client's account scope.
         /// </summary>
-        internal virtual bool IsOrderInAccountScope(string symbol, string orderId) => true;
+        internal virtual Task<bool> IsOrderInAccountScopeAsync(string symbol, string orderId, CancellationToken cancellationToken = default)
+            => Task.FromResult(true);
 
         /// <summary>
         /// Provides the current tickers price
@@ -796,7 +806,18 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public void Dispose()
         {
+            try
+            {
+                _cancellationToken.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
             _cancellationToken.DisposeSafely();
+            if (_boundedHttpClient.IsValueCreated)
+            {
+                _boundedHttpClient.Value.DisposeSafely();
+            }
         }
 
         protected virtual string GetBaseDataEndpoint()
@@ -826,35 +847,98 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
-        /// Executes a single signed REST request bounded by <paramref name="timeout"/> (including any rate-limiter wait),
-        /// without HTTP 429 retry sleeps. Returns <c>null</c> if the time budget expires before sending the request.
+        /// Executes a single signed GET request bounded by a total wall-clock <paramref name="timeout"/>
+        /// from rate-limiter acquisition through reading the final response byte, without HTTP 429 retry sleeps.
         /// </summary>
-        private protected IRestResponse ExecuteBoundedRestRequestWithSignature(
-            IRestRequest request,
+        private protected async Task<(HttpStatusCode StatusCode, string ReasonPhrase, string Content)> ExecuteBoundedGetWithSignatureAsync(
+            string endpoint,
             IDictionary<string, object> parameters,
-            TimeSpan timeout)
+            TimeSpan timeout,
+            CancellationToken cancellationToken = default)
         {
             if (timeout <= TimeSpan.Zero)
             {
-                return null;
+                throw new TimeoutException("Lookup timeout must be positive.");
             }
+
+            CancellationToken clientToken;
+            try
+            {
+                clientToken = _cancellationToken.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new OperationCanceledException();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            clientToken.ThrowIfCancellationRequested();
 
             var stopwatch = Stopwatch.StartNew();
-            if (_restRateLimiter != null && !_restRateLimiter.WaitToProceed(timeout))
+            if (_restRateLimiter != null)
             {
-                return null;
+                bool acquired;
+                try
+                {
+                    acquired = _restRateLimiter.WaitToProceed(timeout);
+                }
+                catch (ObjectDisposedException)
+                {
+                    throw new OperationCanceledException();
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                clientToken.ThrowIfCancellationRequested();
+
+                if (!acquired)
+                {
+                    throw new TimeoutException("Lookup timed out waiting for rate limiter.");
+                }
             }
 
-            var remainingMs = (int)(timeout - stopwatch.Elapsed).TotalMilliseconds;
-            if (remainingMs <= 0)
+            var remaining = timeout - stopwatch.Elapsed;
+            if (remaining <= TimeSpan.Zero)
             {
-                return null;
+                throw new TimeoutException("Lookup timed out waiting for rate limiter.");
             }
 
-            request.Timeout = remainingMs;
-            request.ReadWriteTimeout = remainingMs;
-            SignRequest(request, parameters);
-            return _restClient.Execute(request);
+            var baseUrl = _restClient.BaseUrl?.ToString();
+            if (string.IsNullOrWhiteSpace(baseUrl))
+            {
+                throw new InvalidOperationException("REST base URL is not configured.");
+            }
+
+            parameters.Remove("signature");
+            parameters["timestamp"] = GetNonce();
+            var queryString = string.Join("&", parameters.Select(pair =>
+                $"{Uri.EscapeDataString(pair.Key)}={Uri.EscapeDataString(pair.Value?.ToString() ?? string.Empty)}"));
+            var signature = AuthenticationToken(queryString);
+            var requestUri = new Uri(
+                new Uri($"{baseUrl.TrimEnd('/')}/"),
+                $"{endpoint.TrimStart('/')}?{queryString}&signature={Uri.EscapeDataString(signature)}");
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
+            request.Headers.TryAddWithoutValidation(KeyHeader, ApiKey);
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(clientToken, cancellationToken);
+            linkedCts.CancelAfter(remaining);
+
+            try
+            {
+                using var response = await _boundedHttpClient.Value
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token)
+                    .ConfigureAwait(false);
+                var content = await response.Content.ReadAsStringAsync(linkedCts.Token).ConfigureAwait(false);
+                return (response.StatusCode, response.ReasonPhrase, content);
+            }
+            catch (Exception) when (clientToken.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException();
+            }
+            catch (Exception) when (linkedCts.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Lookup timed out after {timeout.TotalMilliseconds:0}ms.");
+            }
         }
 
         /// <summary>
@@ -883,7 +967,26 @@ namespace QuantConnect.Brokerages.Binance
 
                 if (useSignature)
                 {
-                    SignRequest(request, body);
+                    request.AddOrUpdateHeader(KeyHeader, ApiKey);
+
+                    if (body != null)
+                    {
+                        // Remove the old 'signature' before generating a new authenticated token
+                        body.Remove("signature");
+
+                        body["timestamp"] = GetNonce();
+                        body["signature"] = AuthenticationToken(body.ToQueryString());
+
+                        request.AddOrUpdateParameter("application/x-www-form-urlencoded", Encoding.UTF8.GetBytes(body.ToQueryString()), ParameterType.RequestBody);
+                    }
+                    else
+                    {
+                        var nonce = GetNonce();
+                        var queryString = $"timestamp={nonce}";
+
+                        request.AddOrUpdateParameter("timestamp", nonce.ToStringInvariant(), ParameterType.QueryString);
+                        request.AddOrUpdateParameter("signature", AuthenticationToken(queryString), ParameterType.QueryString);
+                    }
                 }
 
                 response = _restClient.Execute(request);
@@ -892,43 +995,6 @@ namespace QuantConnect.Brokerages.Binance
             } while (++attempts < maxAttempts && (int)response.StatusCode == 429 && !_cancellationToken.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(1 * attempts)));
 
             return response;
-        }
-
-        private void SignRequest(IRestRequest request, IDictionary<string, object> body)
-        {
-            request.AddOrUpdateHeader(KeyHeader, ApiKey);
-
-            if (body != null)
-            {
-                // Remove the old 'signature' before generating a new authenticated token
-                body.Remove("signature");
-
-                body["timestamp"] = GetNonce();
-                if (request.Method == Method.GET)
-                {
-                    var queryString = string.Join("&", body.Select(pair =>
-                        $"{Uri.EscapeDataString(pair.Key)}={Uri.EscapeDataString(pair.Value?.ToString() ?? string.Empty)}"));
-                    body["signature"] = AuthenticationToken(queryString);
-
-                    foreach (var pair in body)
-                    {
-                        request.AddOrUpdateParameter(pair.Key, pair.Value?.ToString(), ParameterType.QueryString);
-                    }
-                }
-                else
-                {
-                    body["signature"] = AuthenticationToken(body.ToQueryString());
-                    request.AddOrUpdateParameter("application/x-www-form-urlencoded", Encoding.UTF8.GetBytes(body.ToQueryString()), ParameterType.RequestBody);
-                }
-            }
-            else
-            {
-                var nonce = GetNonce();
-                var queryString = $"timestamp={nonce}";
-
-                request.AddOrUpdateParameter("timestamp", nonce.ToStringInvariant(), ParameterType.QueryString);
-                request.AddOrUpdateParameter("signature", AuthenticationToken(queryString), ParameterType.QueryString);
-            }
         }
 
         private decimal GetTickerPrice(Order order)

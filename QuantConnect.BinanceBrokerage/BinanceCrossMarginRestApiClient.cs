@@ -16,13 +16,14 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using QuantConnect.Brokerages.Binance.Converters;
 using QuantConnect.Logging;
 using QuantConnect.Securities;
 using QuantConnect.Util;
-using RestSharp;
 using Order = QuantConnect.Orders.Order;
 
 namespace QuantConnect.Brokerages.Binance
@@ -33,8 +34,7 @@ namespace QuantConnect.Brokerages.Binance
     public class BinanceCrossMarginRestApiClient : BinanceBaseRestApiClient
     {
         /// <summary>
-        /// Maximum time spent verifying whether an untracked external margin order belongs to Cross Margin
-        /// while holding the WebSocket concurrent message handler lock.
+        /// End-to-end deadline for verifying whether an untracked external margin order belongs to Cross Margin.
         /// </summary>
         internal TimeSpan ExternalOrderLookupTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -64,6 +64,11 @@ namespace QuantConnect.Brokerages.Binance
         /// Margin User Data Stream v2 PUT/DELETE endpoints authenticate via <see cref="BinanceBaseRestApiClient.KeyHeader"/> only, with no form body.
         /// </summary>
         private protected override bool IncludeListenKeyInSessionRequests => false;
+
+        /// <summary>
+        /// Margin User Data Stream v2 pushes both cross and isolated margin execution reports with identical event fields.
+        /// </summary>
+        internal override bool RequiresExternalOrderScopeVerification => true;
 
         /// <summary>
         /// Creates a new instance
@@ -96,7 +101,7 @@ namespace QuantConnect.Brokerages.Binance
         /// <c>GET /sapi/v1/margin/order</c> with <c>isIsolated=FALSE</c>, since the Margin User Data Stream v2
         /// delivers both cross and isolated margin execution reports with identical event fields.
         /// </summary>
-        internal override bool IsOrderInAccountScope(string symbol, string orderId)
+        internal override async Task<bool> IsOrderInAccountScopeAsync(string symbol, string orderId, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(symbol) || string.IsNullOrWhiteSpace(orderId))
             {
@@ -106,7 +111,6 @@ namespace QuantConnect.Brokerages.Binance
 
             try
             {
-                var request = new RestRequest($"{ApiPrefix}/order", Method.GET);
                 var parameters = new Dictionary<string, object>
                 {
                     ["symbol"] = symbol,
@@ -114,27 +118,19 @@ namespace QuantConnect.Brokerages.Binance
                     ["isIsolated"] = "FALSE"
                 };
 
-                var response = ExecuteBoundedRestRequestWithSignature(request, parameters, ExternalOrderLookupTimeout);
-                if (response == null)
-                {
-                    WarnUnverifiableExternalOrder(symbol, orderId, -1, "Lookup timed out waiting for rate limiter.");
-                    return false;
-                }
+                var (statusCode, reasonPhrase, responseContent) = await ExecuteBoundedGetWithSignatureAsync(
+                    $"{ApiPrefix}/order",
+                    parameters,
+                    ExternalOrderLookupTimeout,
+                    cancellationToken).ConfigureAwait(false);
 
-                if (response.ResponseStatus != ResponseStatus.Completed)
+                if (statusCode == HttpStatusCode.OK)
                 {
-                    WarnUnverifiableExternalOrder(symbol, orderId, (int)response.StatusCode,
-                        $"Request failed ({response.ResponseStatus}): {response.ErrorMessage}");
-                    return false;
-                }
-
-                if (response.StatusCode == HttpStatusCode.OK)
-                {
-                    var content = JObject.Parse(response.Content);
+                    var content = JObject.Parse(responseContent);
                     var isIsolatedToken = content["isIsolated"];
                     if (isIsolatedToken != null && bool.TryParse(isIsolatedToken.ToString(), out var isIsolated) && isIsolated)
                     {
-                        Log.Debug($"BinanceCrossMarginRestApiClient.IsOrderInAccountScope(): Skipping isolated margin order {orderId} ({symbol}).");
+                        Log.Debug($"BinanceCrossMarginRestApiClient.IsOrderInAccountScopeAsync(): Skipping isolated margin order {orderId} ({symbol}).");
                         return false;
                     }
 
@@ -146,18 +142,18 @@ namespace QuantConnect.Brokerages.Binance
                         return true;
                     }
 
-                    WarnUnverifiableExternalOrder(symbol, orderId, (int)response.StatusCode, $"Unexpected response content: {response.Content}");
+                    WarnUnverifiableExternalOrder(symbol, orderId, (int)statusCode, $"Unexpected response content: {responseContent}");
                     return false;
                 }
 
-                if (response.StatusCode == HttpStatusCode.BadRequest || response.StatusCode == HttpStatusCode.NotFound)
+                if (statusCode == HttpStatusCode.BadRequest || statusCode == HttpStatusCode.NotFound)
                 {
                     int? errorCode = null;
-                    if (!string.IsNullOrWhiteSpace(response.Content))
+                    if (!string.IsNullOrWhiteSpace(responseContent))
                     {
                         try
                         {
-                            errorCode = JObject.Parse(response.Content)["code"]?.Value<int>();
+                            errorCode = JObject.Parse(responseContent)["code"]?.Value<int>();
                         }
                         catch (JsonException)
                         {
@@ -166,17 +162,22 @@ namespace QuantConnect.Brokerages.Binance
 
                     if (errorCode is -2013 or -3028)
                     {
-                        Log.Debug($"BinanceCrossMarginRestApiClient.IsOrderInAccountScope(): Skipping non-cross margin order {orderId} ({symbol}) (code {errorCode}).");
+                        Log.Debug($"BinanceCrossMarginRestApiClient.IsOrderInAccountScopeAsync(): Skipping non-cross margin order {orderId} ({symbol}) (code {errorCode}).");
                         return false;
                     }
 
-                    WarnUnverifiableExternalOrder(symbol, orderId, errorCode ?? (int)response.StatusCode,
-                        $"HTTP {(int)response.StatusCode} {response.StatusDescription}, Content: {response.Content}");
+                    WarnUnverifiableExternalOrder(symbol, orderId, errorCode ?? (int)statusCode,
+                        $"HTTP {(int)statusCode} {reasonPhrase}, Content: {responseContent}");
                     return false;
                 }
 
-                WarnUnverifiableExternalOrder(symbol, orderId, (int)response.StatusCode,
-                    $"HTTP {(int)response.StatusCode} {response.StatusDescription}, Content: {response.Content}");
+                WarnUnverifiableExternalOrder(symbol, orderId, (int)statusCode,
+                    $"HTTP {(int)statusCode} {reasonPhrase}, Content: {responseContent}");
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                // Brokerage/client is shutting down; skip without emitting a spurious warning
                 return false;
             }
             catch (Exception ex)
