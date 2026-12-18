@@ -23,12 +23,14 @@
             <PrivateAssets>all</PrivateAssets>
         </PackageReference>
         <PackageReference Include="Microsoft.NET.Test.Sdk" Version="16.9.4" />
+        <PackageReference Include="QuantConnect.Brokerages" Version="2.5.*" ExcludeAssets="all" />
     </ItemGroup>
     <ItemGroup>
         <Using Include="NUnit.Framework.Legacy.ClassicAssert" Alias="Assert" />
     </ItemGroup>
 
     <ItemGroup>
+      <ProjectReference Include="..\..\Lean\Brokerages\QuantConnect.Brokerages.csproj" />
       <ProjectReference Include="..\..\Lean\Tests\QuantConnect.Tests.csproj" />
       <ProjectReference Include="..\QuantConnect.BinanceBrokerage.ToolBox\QuantConnect.BinanceBrokerage.ToolBox.csproj" />
       <ProjectReference Include="..\QuantConnect.BinanceBrokerage\QuantConnect.BinanceBrokerage.csproj" />

@@ -1,0 +1,1519 @@
+/*
+ * QUANTCONNECT.COM - Democratizing Finance, Empowering Individuals.
+ * Lean Algorithmic Trading Engine v2.0. Copyright 2026 QuantConnect Corporation.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+*/
+
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Moq;
+using Newtonsoft.Json;
+using NUnit.Framework;
+using QuantConnect.Brokerages.Binance.Messages;
+using QuantConnect.Data;
+using QuantConnect.Interfaces;
+using QuantConnect.Lean.Engine.DataFeeds;
+using QuantConnect.Orders;
+using QuantConnect.Securities;
+using QuantConnect.Tests.Common.Securities;
+using QuantConnect.Util;
+using Order = QuantConnect.Orders.Order;
+
+namespace QuantConnect.Brokerages.Binance.Tests
+{
+    [TestFixture]
+    public class BinanceUserDataStreamReconnectTests
+    {
+        private const string SpotDataWsUrl = "wss://stream.binance.com:9443/ws";
+        private const string SpotOrderWsUrl = "wss://ws-api.binance.com:9443/ws-api/v3";
+        private const string BinanceUSWsUrl = "wss://stream.binance.us:9443/ws";
+        private const string FuturesWsUrl = "wss://fstream.binance.com/private/ws";
+        private const string CoinFuturesWsUrl = "wss://dstream.binance.com/ws";
+
+        private static readonly TimeSpan WaitTimeout = TimeSpan.FromSeconds(5);
+
+        [Test]
+        public void GetReconnectBackoffDelayDoublesAndCapsAtMaxWithoutOverflow()
+        {
+            var initial = TimeSpan.FromSeconds(1);
+            var max = TimeSpan.FromSeconds(60);
+
+            Assert.AreEqual(TimeSpan.FromSeconds(1), BinanceBrokerage.GetReconnectBackoffDelay(1, initial, max));
+            Assert.AreEqual(TimeSpan.FromSeconds(2), BinanceBrokerage.GetReconnectBackoffDelay(2, initial, max));
+            Assert.AreEqual(TimeSpan.FromSeconds(4), BinanceBrokerage.GetReconnectBackoffDelay(3, initial, max));
+            Assert.AreEqual(TimeSpan.FromSeconds(8), BinanceBrokerage.GetReconnectBackoffDelay(4, initial, max));
+            Assert.AreEqual(TimeSpan.FromSeconds(16), BinanceBrokerage.GetReconnectBackoffDelay(5, initial, max));
+            Assert.AreEqual(TimeSpan.FromSeconds(32), BinanceBrokerage.GetReconnectBackoffDelay(6, initial, max));
+            Assert.AreEqual(TimeSpan.FromSeconds(60), BinanceBrokerage.GetReconnectBackoffDelay(7, initial, max));
+            Assert.AreEqual(TimeSpan.FromSeconds(60), BinanceBrokerage.GetReconnectBackoffDelay(8, initial, max));
+            Assert.AreEqual(TimeSpan.FromSeconds(60), BinanceBrokerage.GetReconnectBackoffDelay(1000, initial, max));
+        }
+
+        [Test]
+        public void DefaultIntervalsMatchProductionSchedule()
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            using var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out _, out _),
+                Market.BinanceUS,
+                webSocket,
+                restClient);
+
+            Assert.AreEqual(TimeSpan.FromHours(23.5), brokerage.ReconnectInterval);
+            Assert.AreEqual(TimeSpan.FromMinutes(30), brokerage.StandardKeepAliveInterval);
+            Assert.AreEqual(TimeSpan.FromHours(23.5), brokerage.CrossMarginKeepAliveInterval);
+            Assert.AreEqual(
+                new[] { TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2) },
+                brokerage.KeepAliveRetryDelays);
+            Assert.AreEqual(TimeSpan.FromSeconds(1), brokerage.ReconnectRetryInitialDelay);
+            Assert.AreEqual(TimeSpan.FromSeconds(60), brokerage.ReconnectRetryMaxDelay);
+        }
+
+        [Test]
+        public void DailyRestartRetriesCreateListenKeyFailuresRecoversAndDeliversFill()
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out var order, out _);
+
+            var createCalls = 0;
+            var recoveredEvent = new ManualResetEventSlim(false);
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                if (call == 1)
+                {
+                    return "listen-key-1";
+                }
+                if (call <= 4)
+                {
+                    throw new InvalidOperationException($"simulated listen-key error #{call}");
+                }
+                return $"listen-key-{call}";
+            };
+
+            using var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm,
+                Market.BinanceUS,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromMilliseconds(60),
+                StandardKeepAliveInterval = Timeout.InfiniteTimeSpan,
+                ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(20),
+                ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(60)
+            };
+
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) =>
+            {
+                messages.Enqueue(e);
+                if (e.Type == BrokerageMessageType.Reconnect)
+                {
+                    // Slow down next scheduled restart so assertions observe the steady post-recovery state
+                    brokerage.ReconnectInterval = TimeSpan.FromHours(23.5);
+                    recoveredEvent.Set();
+                }
+            };
+
+            var baselineHandlers = webSocket.OpenSubscriberCount;
+
+            // Trigger lazy initialization
+            brokerage.GetCashBalance();
+            Assert.IsTrue(brokerage.IsConnected);
+            Assert.AreEqual($"{BinanceUSWsUrl}/listen-key-1", webSocket.InitializedUrls.Last());
+
+            Assert.IsTrue(recoveredEvent.Wait(WaitTimeout), "Brokerage did not recover after listen-key failures.");
+            WaitUntil(() => brokerage.CurrentReconnectTimerInterval == TimeSpan.FromHours(23.5),
+                "Normal reconnect interval was not restored after recovery.");
+
+            Assert.IsTrue(brokerage.IsConnected);
+            Assert.AreEqual(5, Volatile.Read(ref createCalls));
+            Assert.AreEqual($"{BinanceUSWsUrl}/listen-key-5", webSocket.InitializedUrls.Last());
+            Assert.AreEqual(baselineHandlers, webSocket.OpenSubscriberCount, "WebSocket.Open handlers grew across retries.");
+
+            var messageList = messages.ToList();
+            Assert.AreEqual(1, messageList.Count(m => m.Type == BrokerageMessageType.Disconnect));
+            Assert.AreEqual(1, messageList.Count(m => m.Type == BrokerageMessageType.Reconnect));
+            Assert.AreEqual(0, messageList.Count(m => m.Type == BrokerageMessageType.Error));
+            Assert.AreEqual(BrokerageMessageType.Disconnect, messageList[0].Type);
+            Assert.AreEqual(BrokerageMessageType.Reconnect, messageList[1].Type);
+
+            // Deliver a fill on the recovered socket and verify Lean receives it
+            var fills = new List<OrderEvent>();
+            brokerage.OrdersStatusChanged += (_, events) => fills.AddRange(events);
+
+            webSocket.EmitTextMessage(BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "100.00", "0.5"));
+
+            Assert.AreEqual(1, fills.Count);
+            Assert.AreEqual(OrderStatus.Filled, fills[0].Status);
+            Assert.AreEqual(order.Id, fills[0].OrderId);
+            Assert.AreEqual(0.5m, fills[0].FillQuantity);
+            Assert.AreEqual(100m, fills[0].FillPrice);
+        }
+
+        [Test]
+        public void DailyRestartRetriesConnectFailuresClosesPendingAttemptsAndRestoresNormalIntervalOnlyAfterOpen()
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out var order, out _);
+
+            var connectCalls = 0;
+            var sawNonNormalIntervalDuringBackoff = false;
+            var sawKeepAliveDisarmedDuringBackoff = false;
+            var recoveredEvent = new ManualResetEventSlim(false);
+
+            using var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm,
+                Market.BinanceUS,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromMilliseconds(50),
+                StandardKeepAliveInterval = TimeSpan.FromHours(1),
+                ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(25),
+                ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(100)
+            };
+
+            webSocket.OnConnect = () =>
+            {
+                var call = Interlocked.Increment(ref connectCalls);
+                if (call == 1)
+                {
+                    webSocket.SimulateOpen();
+                    return;
+                }
+
+                if (call <= 4)
+                {
+                    if (call >= 3)
+                    {
+                        // During retries, normal 23.5h/50ms schedule must not be restored and keepalive must be stopped
+                        sawKeepAliveDisarmedDuringBackoff = brokerage.CurrentKeepAliveTimerInterval == null;
+                    }
+                    // Simulate a pending wrapper attempt (socket stays closed) that fails
+                    webSocket.HasPendingAttempt = true;
+                    throw new TimeoutException($"connect timeout #{call}");
+                }
+
+                brokerage.ReconnectInterval = TimeSpan.FromHours(23.5);
+                brokerage.StandardKeepAliveInterval = TimeSpan.FromMinutes(30);
+                webSocket.SimulateOpen();
+            };
+
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) =>
+            {
+                messages.Enqueue(e);
+                if (e.Type == BrokerageMessageType.Disconnect)
+                {
+                    sawNonNormalIntervalDuringBackoff = brokerage.CurrentReconnectTimerInterval != TimeSpan.FromHours(23.5);
+                }
+                else if (e.Type == BrokerageMessageType.Reconnect)
+                {
+                    recoveredEvent.Set();
+                }
+            };
+
+            var baselineHandlers = webSocket.OpenSubscriberCount;
+
+            brokerage.GetCashBalance();
+            Assert.IsTrue(recoveredEvent.Wait(WaitTimeout), "Brokerage did not recover after connect failures.");
+            WaitUntil(() => brokerage.CurrentReconnectTimerInterval == TimeSpan.FromHours(23.5)
+                && brokerage.CurrentKeepAliveTimerInterval == TimeSpan.FromMinutes(30),
+                "Normal timers were not restored after recovery.");
+
+            Assert.IsTrue(sawNonNormalIntervalDuringBackoff);
+            Assert.IsTrue(sawKeepAliveDisarmedDuringBackoff);
+            Assert.IsFalse(webSocket.HasPendingAttempt, "Pending wrapper attempt was not closed.");
+            Assert.GreaterOrEqual(webSocket.CloseWhileNotOpenCount, 3,
+                "Close must be called on failed connect attempts even when WebSocket.IsOpen is false.");
+            Assert.AreEqual(baselineHandlers, webSocket.OpenSubscriberCount,
+                "Temporary ConnectSync Open handler leaked on failed connect attempts.");
+
+            var messageList = messages.ToList();
+            Assert.AreEqual(1, messageList.Count(m => m.Type == BrokerageMessageType.Disconnect));
+            Assert.AreEqual(1, messageList.Count(m => m.Type == BrokerageMessageType.Reconnect));
+            Assert.AreEqual(0, messageList.Count(m => m.Type == BrokerageMessageType.Error));
+
+            var fills = new List<OrderEvent>();
+            brokerage.OrdersStatusChanged += (_, events) => fills.AddRange(events);
+            webSocket.EmitTextMessage(BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "105.00", "0.25"));
+
+            Assert.AreEqual(1, fills.Count);
+            Assert.AreEqual(OrderStatus.Filled, fills[0].Status);
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void DailyRestartCatchesCloseAndStopSessionExceptionsAndRecovers(bool throwInStopSession)
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out _, out _);
+
+            var closeFailureCalls = 0;
+            if (throwInStopSession)
+            {
+                restClient.OnStopSession = () =>
+                {
+                    if (Interlocked.Increment(ref closeFailureCalls) <= 2)
+                    {
+                        throw new InvalidOperationException("stop session failed");
+                    }
+                };
+            }
+            else
+            {
+                webSocket.OnClose = () =>
+                {
+                    if (Interlocked.Increment(ref closeFailureCalls) <= 2)
+                    {
+                        throw new InvalidOperationException("close failed");
+                    }
+                };
+            }
+
+            var recoveredEvent = new ManualResetEventSlim(false);
+            using var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm,
+                Market.BinanceUS,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromMilliseconds(50),
+                StandardKeepAliveInterval = Timeout.InfiniteTimeSpan,
+                ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(20),
+                ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(60)
+            };
+
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) =>
+            {
+                messages.Enqueue(e);
+                if (e.Type == BrokerageMessageType.Reconnect)
+                {
+                    brokerage.ReconnectInterval = TimeSpan.FromHours(23.5);
+                    recoveredEvent.Set();
+                }
+            };
+
+            brokerage.GetCashBalance();
+            Assert.IsTrue(recoveredEvent.Wait(WaitTimeout), "Brokerage did not recover after close failures.");
+            WaitUntil(() => brokerage.CurrentReconnectTimerInterval == TimeSpan.FromHours(23.5),
+                "Normal reconnect interval was not restored.");
+
+            Assert.IsTrue(brokerage.IsConnected);
+            Assert.AreEqual(throwInStopSession ? 1 : 3, Volatile.Read(ref closeFailureCalls));
+            Assert.AreEqual(1, messages.Count(m => m.Type == BrokerageMessageType.Disconnect));
+            Assert.AreEqual(1, messages.Count(m => m.Type == BrokerageMessageType.Reconnect));
+        }
+
+        [Test]
+        public void RealWebSocketClientWrapperRecoversAfterListenKeyOutageAndDeliversFill()
+        {
+            var tcpListener = new TcpListener(IPAddress.Loopback, 0);
+            tcpListener.Start();
+            var port = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+            tcpListener.Stop();
+
+            using var server = new HttpListener();
+            server.Prefixes.Add($"http://127.0.0.1:{port}/");
+            server.Start();
+
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out var order, out _);
+            var fillPayload = BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "123.45", "0.5");
+            var connectedPaths = new ConcurrentQueue<string>();
+            using var serverCts = new CancellationTokenSource();
+
+            var serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    HttpListenerContext context;
+                    try
+                    {
+                        context = await server.GetContextAsync().ConfigureAwait(false);
+                    }
+                    catch (HttpListenerException)
+                    {
+                        break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+
+                    var path = context.Request.Url.AbsolutePath;
+                    connectedPaths.Enqueue(path);
+                    var wsContext = await context.AcceptWebSocketAsync(null).ConfigureAwait(false);
+                    _ = Task.Run(async () =>
+                    {
+                        using var ws = wsContext.WebSocket;
+                        if (path.EndsWith("/key-4", StringComparison.Ordinal))
+                        {
+                            var bytes = Encoding.UTF8.GetBytes(fillPayload);
+                            await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, serverCts.Token).ConfigureAwait(false);
+                        }
+
+                        var buffer = new byte[1024];
+                        try
+                        {
+                            while (ws.State == WebSocketState.Open && !serverCts.IsCancellationRequested)
+                            {
+                                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), serverCts.Token).ConfigureAwait(false);
+                                if (result.MessageType == WebSocketMessageType.Close)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // client closed or aborted
+                        }
+                    });
+                }
+            });
+
+            var restClient = new FakeRestApiClient();
+            var createCalls = 0;
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                if (call == 1)
+                {
+                    return "key-1";
+                }
+                if (call <= 3)
+                {
+                    throw new InvalidOperationException($"simulated REST failure #{call}");
+                }
+                return $"key-{call}";
+            };
+
+            var wsBaseUrl = $"ws://127.0.0.1:{port}/ws";
+            var recoveredEvent = new ManualResetEventSlim(false);
+            var fillReceivedEvent = new ManualResetEventSlim(false);
+            var fills = new ConcurrentQueue<OrderEvent>();
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+
+            try
+            {
+                using var brokerage = new TestBinanceBrokerage(
+                    wsBaseUrl,
+                    wsBaseUrl,
+                    algorithm,
+                    Market.BinanceUS,
+                    new WebSocketClientWrapper(),
+                    restClient)
+                {
+                    ReconnectInterval = TimeSpan.FromMilliseconds(80),
+                    StandardKeepAliveInterval = Timeout.InfiniteTimeSpan,
+                    ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(30),
+                    ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(80)
+                };
+
+                brokerage.Message += (_, e) =>
+                {
+                    messages.Enqueue(e);
+                    if (e.Type == BrokerageMessageType.Reconnect)
+                    {
+                        brokerage.ReconnectInterval = TimeSpan.FromHours(23.5);
+                        recoveredEvent.Set();
+                    }
+                };
+                brokerage.OrdersStatusChanged += (_, events) =>
+                {
+                    foreach (var orderEvent in events)
+                    {
+                        fills.Enqueue(orderEvent);
+                    }
+                    fillReceivedEvent.Set();
+                };
+
+                brokerage.GetCashBalance();
+                Assert.IsTrue(brokerage.IsConnected);
+
+                Assert.IsTrue(recoveredEvent.Wait(WaitTimeout), "Real WebSocketClientWrapper did not recover.");
+                Assert.IsTrue(fillReceivedEvent.Wait(WaitTimeout), "Fill was not received after real WebSocket recovery.");
+                WaitUntil(() => brokerage.CurrentReconnectTimerInterval == TimeSpan.FromHours(23.5),
+                    "Normal reconnect interval was not restored.");
+
+                Assert.IsTrue(brokerage.IsConnected);
+                Assert.IsTrue(connectedPaths.Any(p => p.EndsWith("/key-1", StringComparison.Ordinal)));
+                Assert.IsTrue(connectedPaths.Any(p => p.EndsWith("/key-4", StringComparison.Ordinal)));
+                Assert.AreEqual(1, messages.Count(m => m.Type == BrokerageMessageType.Disconnect));
+                Assert.AreEqual(1, messages.Count(m => m.Type == BrokerageMessageType.Reconnect));
+
+                var fillList = fills.ToList();
+                Assert.AreEqual(1, fillList.Count);
+                Assert.AreEqual(OrderStatus.Filled, fillList[0].Status);
+                Assert.AreEqual(123.45m, fillList[0].FillPrice);
+                Assert.AreEqual(0.5m, fillList[0].FillQuantity);
+            }
+            finally
+            {
+                serverCts.Cancel();
+                server.Stop();
+                serverTask.Wait(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        [Test]
+        public void KeepAliveRetriesBothFalseAndExceptionWithoutClosingWorkingSocket()
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out _, out _);
+
+            var keepAliveCalls = 0;
+            var recovered = new ManualResetEventSlim(false);
+
+            using var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm,
+                Market.BinanceUS,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = Timeout.InfiniteTimeSpan,
+                StandardKeepAliveInterval = TimeSpan.FromMilliseconds(40),
+                KeepAliveRetryDelays = [TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(30)]
+            };
+
+            restClient.OnSessionKeepAlive = () =>
+            {
+                var call = Interlocked.Increment(ref keepAliveCalls);
+                if (call == 1)
+                {
+                    return false;
+                }
+                if (call == 2)
+                {
+                    throw new InvalidOperationException("transient keep-alive error");
+                }
+
+                brokerage.StandardKeepAliveInterval = TimeSpan.FromMinutes(30);
+                recovered.Set();
+                return true;
+            };
+
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) => messages.Enqueue(e);
+
+            brokerage.GetCashBalance();
+            Assert.IsTrue(recovered.Wait(WaitTimeout), "Keep-alive did not succeed on second retry.");
+            WaitUntil(() => brokerage.CurrentKeepAliveTimerInterval == TimeSpan.FromMinutes(30),
+                "Normal keep-alive interval was not restored after retry succeeded.");
+
+            Assert.AreEqual(3, Volatile.Read(ref keepAliveCalls));
+            Assert.AreEqual(0, webSocket.CloseCount, "Working socket must stay open during transient refresh failures.");
+            Assert.IsTrue(brokerage.IsConnected);
+            Assert.AreEqual(2, messages.Count(m => m.Type == BrokerageMessageType.Warning));
+            Assert.AreEqual(0, messages.Count(m => m.Type == BrokerageMessageType.Disconnect));
+            Assert.AreEqual(0, messages.Count(m => m.Type == BrokerageMessageType.Reconnect));
+            Assert.AreEqual(0, messages.Count(m => m.Type == BrokerageMessageType.Error));
+        }
+
+        [Test]
+        public void KeepAliveEscalatesToRestartAfterTwoRetriesAndRecoversThroughBackoff()
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out var order, out _);
+
+            var keepAliveCalls = 0;
+            var createCalls = 0;
+            var recoveredEvent = new ManualResetEventSlim(false);
+
+            restClient.OnSessionKeepAlive = () =>
+            {
+                var call = Interlocked.Increment(ref keepAliveCalls);
+                if (call == 1)
+                {
+                    return false;
+                }
+                if (call == 2)
+                {
+                    throw new InvalidOperationException("refresh error #2");
+                }
+                return false;
+            };
+
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                if (call == 1)
+                {
+                    return "key-initial";
+                }
+                if (call <= 3)
+                {
+                    throw new InvalidOperationException($"restart create key failed #{call}");
+                }
+                return $"key-{call}";
+            };
+
+            using var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm,
+                Market.BinanceUS,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromHours(23.5),
+                StandardKeepAliveInterval = TimeSpan.FromMilliseconds(40),
+                KeepAliveRetryDelays = [TimeSpan.FromMilliseconds(15), TimeSpan.FromMilliseconds(20)],
+                ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(20),
+                ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(60)
+            };
+
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) =>
+            {
+                messages.Enqueue(e);
+                if (e.Type == BrokerageMessageType.Reconnect)
+                {
+                    brokerage.StandardKeepAliveInterval = TimeSpan.FromMinutes(30);
+                    recoveredEvent.Set();
+                }
+            };
+
+            brokerage.GetCashBalance();
+            Assert.IsTrue(recoveredEvent.Wait(WaitTimeout), "Escalated restart did not recover.");
+            WaitUntil(() => brokerage.CurrentKeepAliveTimerInterval == TimeSpan.FromMinutes(30)
+                && brokerage.CurrentReconnectTimerInterval == TimeSpan.FromHours(23.5),
+                "Normal intervals were not restored after keep-alive escalated restart.");
+
+            Assert.AreEqual(3, Volatile.Read(ref keepAliveCalls), "Expected initial keep-alive plus two retries before restarting.");
+            Assert.AreEqual(4, Volatile.Read(ref createCalls));
+            Assert.AreEqual($"{BinanceUSWsUrl}/key-4", webSocket.InitializedUrls.Last());
+
+            var messageList = messages.ToList();
+            Assert.AreEqual(3, messageList.Count(m => m.Type == BrokerageMessageType.Warning));
+            Assert.AreEqual(1, messageList.Count(m => m.Type == BrokerageMessageType.Disconnect));
+            Assert.AreEqual(1, messageList.Count(m => m.Type == BrokerageMessageType.Reconnect));
+            Assert.AreEqual(0, messageList.Count(m => m.Type == BrokerageMessageType.Error));
+
+            var fills = new List<OrderEvent>();
+            brokerage.OrdersStatusChanged += (_, events) => fills.AddRange(events);
+            webSocket.EmitTextMessage(BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "110.00", "1.0"));
+            Assert.AreEqual(1, fills.Count);
+            Assert.AreEqual(OrderStatus.Filled, fills[0].Status);
+        }
+
+        [Test]
+        public void WsApiSignatureModeSkipsKeepAliveAndRetriesDailyRestart()
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.Binance, out var order, out _);
+
+            var connectCalls = 0;
+            var recoveredEvent = new ManualResetEventSlim(false);
+
+            using var brokerage = new TestBinanceBrokerage(
+                SpotDataWsUrl,
+                SpotOrderWsUrl,
+                algorithm,
+                Market.Binance,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromMilliseconds(50),
+                StandardKeepAliveInterval = TimeSpan.FromMilliseconds(15),
+                ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(20),
+                ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(60)
+            };
+
+            webSocket.OnConnect = () =>
+            {
+                var call = Interlocked.Increment(ref connectCalls);
+                if (call == 1)
+                {
+                    webSocket.SimulateOpen();
+                    return;
+                }
+                if (call <= 3)
+                {
+                    throw new InvalidOperationException($"signature ws connect failed #{call}");
+                }
+
+                brokerage.ReconnectInterval = TimeSpan.FromHours(23.5);
+                webSocket.SimulateOpen();
+            };
+
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) =>
+            {
+                messages.Enqueue(e);
+                if (e.Type == BrokerageMessageType.Reconnect)
+                {
+                    recoveredEvent.Set();
+                }
+            };
+
+            brokerage.GetCashBalance();
+            Assert.IsNull(brokerage.CurrentKeepAliveTimerInterval, "Signature mode must skip keep-alive.");
+
+            Assert.IsTrue(recoveredEvent.Wait(WaitTimeout), "Signature mode restart did not recover.");
+            WaitUntil(() => brokerage.CurrentReconnectTimerInterval == TimeSpan.FromHours(23.5),
+                "Normal reconnect interval was not restored in signature mode.");
+
+            Assert.IsNull(brokerage.CurrentKeepAliveTimerInterval);
+            Assert.AreEqual(0, restClient.CreateListenKeyCalls, "Signature mode must not call CreateListenKey.");
+            Assert.AreEqual(0, restClient.SessionKeepAliveCalls, "Signature mode must not call SessionKeepAlive.");
+            Assert.AreEqual(2, webSocket.SentMessages.Count(m => m.Contains("userDataStream.subscribe.signature", StringComparison.Ordinal)));
+            Assert.AreEqual(1, messages.Count(m => m.Type == BrokerageMessageType.Disconnect));
+            Assert.AreEqual(1, messages.Count(m => m.Type == BrokerageMessageType.Reconnect));
+
+            // Deliver WS-API envelope fill
+            var fills = new List<OrderEvent>();
+            brokerage.OrdersStatusChanged += (_, events) => fills.AddRange(events);
+            webSocket.EmitTextMessage($"{{\"subscriptionId\":1,\"event\":{BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "120.00", "0.5")}}}");
+            Assert.AreEqual(1, fills.Count);
+            Assert.AreEqual(OrderStatus.Filled, fills[0].Status);
+        }
+
+        [Test]
+        public void CrossMarginModeRetriesFailedSubscribeKeepAliveAndRecoversViaRestart()
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Margin, Market.Binance, out var order, out _);
+
+            var sendFailDuringKeepAlive = true;
+            var keepAliveCalls = 0;
+            var createCalls = 0;
+            var restartCompleted = new ManualResetEventSlim(false);
+
+            restClient.OnCreateListenKey = () => $"margin-token-{Interlocked.Increment(ref createCalls)}";
+            restClient.OnSessionKeepAlive = () =>
+            {
+                Interlocked.Increment(ref keepAliveCalls);
+                return true;
+            };
+
+            using var brokerage = new TestBinanceBrokerage(
+                SpotDataWsUrl,
+                SpotOrderWsUrl,
+                algorithm,
+                Market.Binance,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromHours(23.5),
+                CrossMarginKeepAliveInterval = TimeSpan.FromMilliseconds(40),
+                KeepAliveRetryDelays = [TimeSpan.FromMilliseconds(15), TimeSpan.FromMilliseconds(20)],
+                ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(20),
+                ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(60)
+            };
+
+            webSocket.OnSend = payload =>
+            {
+                // Allow initial startup subscribe; fail sends triggered during keep-alive until escalated restart opens
+                if (sendFailDuringKeepAlive && Volatile.Read(ref keepAliveCalls) > 0 && Volatile.Read(ref createCalls) == 1)
+                {
+                    throw new InvalidOperationException("ws send failed during margin keep-alive");
+                }
+
+                if (Volatile.Read(ref createCalls) >= 2 && payload.Contains("margin-token-2", StringComparison.Ordinal))
+                {
+                    brokerage.CrossMarginKeepAliveInterval = TimeSpan.FromHours(23.5);
+                    sendFailDuringKeepAlive = false;
+                    restartCompleted.Set();
+                }
+            };
+
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) => messages.Enqueue(e);
+
+            brokerage.GetCashBalance();
+            Assert.IsTrue(restartCompleted.Wait(WaitTimeout), "Cross Margin keep-alive did not escalate and recover.");
+            WaitUntil(() => brokerage.CurrentCrossMarginTimersRestored(),
+                "Cross Margin normal timers were not restored.");
+
+            Assert.AreEqual(3, Volatile.Read(ref keepAliveCalls));
+            Assert.AreEqual(2, Volatile.Read(ref createCalls));
+            Assert.AreEqual(3, messages.Count(m => m.Type == BrokerageMessageType.Warning));
+            Assert.AreEqual(0, messages.Count(m => m.Type == BrokerageMessageType.Disconnect));
+            Assert.AreEqual(0, messages.Count(m => m.Type == BrokerageMessageType.Reconnect));
+
+            var fills = new List<OrderEvent>();
+            brokerage.OrdersStatusChanged += (_, events) => fills.AddRange(events);
+            webSocket.EmitTextMessage(BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "95.00", "0.4"));
+            Assert.AreEqual(1, fills.Count);
+            Assert.AreEqual(OrderStatus.Filled, fills[0].Status);
+        }
+
+        [TestCase("BinanceUS")]
+        [TestCase("BinanceFutures")]
+        [TestCase("BinanceCoinFutures")]
+        public void AllSubclassBrokeragesRecoverAndDeliverFillsAfterRestartFailure(string brokerageKind)
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var market = brokerageKind == "BinanceUS" ? Market.BinanceUS : Market.Binance;
+            var securityType = brokerageKind == "BinanceUS" ? SecurityType.Crypto : SecurityType.CryptoFuture;
+            var ticker = brokerageKind == "BinanceCoinFutures" ? "BTCUSD" : "BTCUSDT";
+            var algorithm = CreateAlgorithm(AccountType.Margin, market, out var order, out _, securityType, ticker);
+
+            var createCalls = 0;
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                if (call == 2)
+                {
+                    throw new InvalidOperationException("transient restart error");
+                }
+                return $"key-{call}";
+            };
+
+            BinanceBrokerage brokerage = brokerageKind switch
+            {
+                "BinanceUS" => new TestBinanceUSBrokerage(BinanceUSWsUrl, algorithm, webSocket, restClient),
+                "BinanceFutures" => new TestBinanceFuturesBrokerage(FuturesWsUrl, algorithm, webSocket, restClient),
+                "BinanceCoinFutures" => new TestBinanceCoinFuturesBrokerage(CoinFuturesWsUrl, algorithm, webSocket, restClient),
+                _ => throw new ArgumentOutOfRangeException(nameof(brokerageKind))
+            };
+
+            using (brokerage)
+            {
+                brokerage.ReconnectInterval = TimeSpan.FromMilliseconds(50);
+                brokerage.StandardKeepAliveInterval = Timeout.InfiniteTimeSpan;
+                brokerage.ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(20);
+                brokerage.ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(60);
+
+                var recoveredEvent = new ManualResetEventSlim(false);
+                var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+                brokerage.Message += (_, e) =>
+                {
+                    messages.Enqueue(e);
+                    if (e.Type == BrokerageMessageType.Reconnect)
+                    {
+                        brokerage.ReconnectInterval = TimeSpan.FromHours(23.5);
+                        recoveredEvent.Set();
+                    }
+                };
+
+                brokerage.GetCashBalance();
+                Assert.IsTrue(recoveredEvent.Wait(WaitTimeout), $"{brokerageKind} did not recover.");
+                WaitUntil(() => brokerage.CurrentReconnectTimerInterval == TimeSpan.FromHours(23.5),
+                    $"{brokerageKind} did not restore normal reconnect interval.");
+
+                Assert.AreEqual(1, messages.Count(m => m.Type == BrokerageMessageType.Disconnect));
+                Assert.AreEqual(1, messages.Count(m => m.Type == BrokerageMessageType.Reconnect));
+
+                var fills = new List<OrderEvent>();
+                brokerage.OrdersStatusChanged += (_, events) => fills.AddRange(events);
+                var payload = securityType == SecurityType.CryptoFuture
+                    ? BuildFuturesFillJson(order.BrokerId[0], ticker, "50000", "1")
+                    : BuildSpotFillJson(order.BrokerId[0], ticker, "50000", "1");
+                webSocket.EmitTextMessage(payload);
+
+                Assert.AreEqual(1, fills.Count);
+                Assert.AreEqual(OrderStatus.Filled, fills[0].Status);
+            }
+        }
+
+        [Test]
+        public void KeepAliveAndRestartNeverOverlapAndPrioritizeRestartWhenBothAreDue()
+        {
+            // Part 1: When both timers are due at the same interval, restart is prioritized and keep-alive is skipped
+            var webSocket1 = new FakeUserDataWebSocket();
+            var restClient1 = new FakeRestApiClient();
+            var algorithm1 = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out _, out _);
+            var restarted1 = new ManualResetEventSlim(false);
+            var createCalls1 = 0;
+
+            using (var brokerage1 = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm1,
+                Market.BinanceUS,
+                webSocket1,
+                restClient1)
+            {
+                ReconnectInterval = TimeSpan.FromMilliseconds(60),
+                StandardKeepAliveInterval = TimeSpan.FromMilliseconds(60)
+            })
+            {
+                restClient1.OnCreateListenKey = () =>
+                {
+                    var call = Interlocked.Increment(ref createCalls1);
+                    if (call >= 2)
+                    {
+                        brokerage1.ReconnectInterval = TimeSpan.FromHours(23.5);
+                        brokerage1.StandardKeepAliveInterval = TimeSpan.FromMinutes(30);
+                        restarted1.Set();
+                    }
+                    return $"key-{call}";
+                };
+
+                brokerage1.GetCashBalance();
+                Assert.IsTrue(restarted1.Wait(WaitTimeout), "Scheduled restart did not execute when both timers were due.");
+                Assert.AreEqual(0, restClient1.SessionKeepAliveCalls,
+                    "Keep-alive must be skipped when restart is due at the same time.");
+            }
+
+            // Part 2: When reconnect fires while keep-alive is in flight, they serialize with zero overlap
+            var webSocket2 = new FakeUserDataWebSocket();
+            var restClient2 = new FakeRestApiClient();
+            var algorithm2 = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out _, out _);
+
+            var activeOps = 0;
+            var maxConcurrentOps = 0;
+            var keepAliveEntered = new ManualResetEventSlim(false);
+            var releaseKeepAlive = new ManualResetEventSlim(false);
+            var restartDone = new ManualResetEventSlim(false);
+            var createCalls2 = 0;
+
+            using var brokerage2 = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm2,
+                Market.BinanceUS,
+                webSocket2,
+                restClient2)
+            {
+                StandardKeepAliveInterval = TimeSpan.FromMilliseconds(30),
+                ReconnectInterval = TimeSpan.FromMilliseconds(120)
+            };
+
+            restClient2.OnSessionKeepAlive = () =>
+            {
+                var current = Interlocked.Increment(ref activeOps);
+                UpdateMax(ref maxConcurrentOps, current);
+                try
+                {
+                    keepAliveEntered.Set();
+                    releaseKeepAlive.Wait(WaitTimeout);
+                    return true;
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref activeOps);
+                }
+            };
+
+            restClient2.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls2);
+                if (call == 1)
+                {
+                    return "key-1";
+                }
+
+                var current = Interlocked.Increment(ref activeOps);
+                UpdateMax(ref maxConcurrentOps, current);
+                try
+                {
+                    brokerage2.ReconnectInterval = TimeSpan.FromHours(23.5);
+                    brokerage2.StandardKeepAliveInterval = TimeSpan.FromMinutes(30);
+                    return $"key-{call}";
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref activeOps);
+                    restartDone.Set();
+                }
+            };
+
+            brokerage2.GetCashBalance();
+            Assert.IsTrue(keepAliveEntered.Wait(WaitTimeout), "Keep-alive did not start.");
+            // Wait long enough for the 120ms reconnect timer to fire while keep-alive is still blocked
+            Thread.Sleep(180);
+            Assert.AreEqual(1, Volatile.Read(ref createCalls2), "Restart must not overlap an in-flight keep-alive.");
+
+            releaseKeepAlive.Set();
+            Assert.IsTrue(restartDone.Wait(WaitTimeout), "Queued restart did not run after keep-alive finished.");
+            Assert.AreEqual(1, Volatile.Read(ref maxConcurrentOps), "Keep-alive and restart must never overlap.");
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ExplicitDisconnectOrDisposeWhileClosedInvalidatesQueuedRetriesWithoutResurrection(bool useDispose)
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out _, out _);
+
+            var createCalls = 0;
+            var disconnectedEvent = new ManualResetEventSlim(false);
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                if (call == 1)
+                {
+                    return "key-1";
+                }
+                throw new InvalidOperationException("outage");
+            };
+
+            var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm,
+                Market.BinanceUS,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromMilliseconds(40),
+                StandardKeepAliveInterval = Timeout.InfiniteTimeSpan,
+                ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(200),
+                ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(200)
+            };
+
+            try
+            {
+                brokerage.Message += (_, e) =>
+                {
+                    if (e.Type == BrokerageMessageType.Disconnect)
+                    {
+                        disconnectedEvent.Set();
+                    }
+                };
+
+                brokerage.GetCashBalance();
+                Assert.IsTrue(disconnectedEvent.Wait(WaitTimeout), "Expected Disconnect on first restart failure.");
+                WaitUntil(() => brokerage.CurrentReconnectTimerInterval == TimeSpan.FromMilliseconds(200),
+                    "Backoff retry timer was not armed.");
+
+                // Socket is already closed when explicit Disconnect/Dispose runs
+                Assert.IsFalse(webSocket.IsOpen);
+                var callsAtShutdown = Volatile.Read(ref createCalls);
+                var closeCountBeforeShutdown = webSocket.CloseCount;
+
+                if (useDispose)
+                {
+                    brokerage.Dispose();
+                }
+                else
+                {
+                    brokerage.Disconnect();
+                }
+
+                Assert.IsNull(brokerage.CurrentReconnectTimerInterval);
+                Assert.IsNull(brokerage.CurrentKeepAliveTimerInterval);
+                Assert.Greater(webSocket.CloseCount, closeCountBeforeShutdown,
+                    "Explicit shutdown must close pending wrapper attempts even when WebSocket.IsOpen is false.");
+
+                // Wait well past the 200ms retry delay to ensure no retry resurrects the connection
+                Thread.Sleep(350);
+                Assert.AreEqual(callsAtShutdown, Volatile.Read(ref createCalls),
+                    "Queued retries must not run after Disconnect/Dispose.");
+                Assert.IsFalse(webSocket.IsOpen, "WebSocket must not resurrect after Disconnect/Dispose.");
+            }
+            finally
+            {
+                brokerage.Dispose();
+            }
+        }
+
+        [Test]
+        public void ShutdownDuringInFlightRestartPreventsSocketResurrection()
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out _, out _);
+
+            var createCalls = 0;
+            var secondCreateEntered = new ManualResetEventSlim(false);
+            var releaseSecondCreate = new ManualResetEventSlim(false);
+
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                if (call == 1)
+                {
+                    return "key-1";
+                }
+                secondCreateEntered.Set();
+                releaseSecondCreate.Wait(WaitTimeout);
+                return "key-2";
+            };
+
+            using var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm,
+                Market.BinanceUS,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromMilliseconds(40),
+                StandardKeepAliveInterval = Timeout.InfiniteTimeSpan
+            };
+
+            brokerage.GetCashBalance();
+            Assert.IsTrue(secondCreateEntered.Wait(WaitTimeout), "Restart did not enter CreateListenKey.");
+
+            // Explicitly disconnect while CreateListenKey is in flight
+            brokerage.Disconnect();
+            releaseSecondCreate.Set();
+
+            Thread.Sleep(150);
+            Assert.IsFalse(webSocket.IsOpen, "Socket must not open after Disconnect during in-flight restart.");
+            Assert.IsNull(brokerage.CurrentReconnectTimerInterval);
+            Assert.IsNull(brokerage.CurrentKeepAliveTimerInterval);
+        }
+
+        [Test]
+        public void SecondOutageEmitsSecondDisconnectReconnectPair()
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out _, out _);
+
+            var createCalls = 0;
+            var reconnectCount = 0;
+            var secondRecovery = new ManualResetEventSlim(false);
+
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                // Fail once on outage #1 (call 2) and once on outage #2 (call 4)
+                if (call == 2 || call == 4)
+                {
+                    throw new InvalidOperationException($"outage at call {call}");
+                }
+                return $"key-{call}";
+            };
+
+            using var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm,
+                Market.BinanceUS,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromMilliseconds(50),
+                StandardKeepAliveInterval = Timeout.InfiniteTimeSpan,
+                ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(20),
+                ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(40)
+            };
+
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) =>
+            {
+                messages.Enqueue(e);
+                if (e.Type == BrokerageMessageType.Reconnect && Interlocked.Increment(ref reconnectCount) == 2)
+                {
+                    brokerage.ReconnectInterval = TimeSpan.FromHours(23.5);
+                    secondRecovery.Set();
+                }
+            };
+
+            brokerage.GetCashBalance();
+            Assert.IsTrue(secondRecovery.Wait(WaitTimeout), "Second outage recovery did not complete.");
+
+            var types = messages.Select(m => m.Type).ToList();
+            Assert.AreEqual(
+                new[]
+                {
+                    BrokerageMessageType.Disconnect,
+                    BrokerageMessageType.Reconnect,
+                    BrokerageMessageType.Disconnect,
+                    BrokerageMessageType.Reconnect
+                },
+                types);
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void LazyStartupExceptionsArePreservedWithoutArmingTimersOrRetrying(bool failInCreateListenKey)
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out _, out _);
+
+            if (failInCreateListenKey)
+            {
+                restClient.OnCreateListenKey = () => throw new InvalidOperationException("startup listen-key failed");
+            }
+            else
+            {
+                webSocket.OnConnect = () => throw new InvalidOperationException("startup connect failed");
+            }
+
+            using var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm,
+                Market.BinanceUS,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromMilliseconds(30),
+                StandardKeepAliveInterval = TimeSpan.FromMilliseconds(30),
+                ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(15)
+            };
+
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) => messages.Enqueue(e);
+
+            var ex = Assert.Throws<InvalidOperationException>(() => brokerage.GetCashBalance());
+            Assert.IsTrue(ex.Message.Contains(failInCreateListenKey ? "startup listen-key failed" : "startup connect failed", StringComparison.Ordinal));
+
+            Assert.IsNull(brokerage.CurrentReconnectTimerInterval);
+            Assert.IsNull(brokerage.CurrentKeepAliveTimerInterval);
+            Assert.AreEqual(0, messages.Count);
+
+            var createCountAfterFailure = restClient.CreateListenKeyCalls;
+            var connectCountAfterFailure = webSocket.ConnectCount;
+            Thread.Sleep(150);
+
+            Assert.AreEqual(createCountAfterFailure, restClient.CreateListenKeyCalls, "Failed lazy startup must not retry.");
+            Assert.AreEqual(connectCountAfterFailure, webSocket.ConnectCount, "Failed lazy startup must not retry.");
+        }
+
+        private static IAlgorithm CreateAlgorithm(
+            AccountType accountType,
+            string market,
+            out Order trackedOrder,
+            out SecurityTransactionManager transactions,
+            SecurityType securityType = SecurityType.Crypto,
+            string ticker = "BTCUSDT")
+        {
+            var securities = new SecurityManager(new TimeKeeper(DateTime.UtcNow, TimeZones.Utc));
+            var algorithmSettings = new AlgorithmSettings();
+            transactions = new SecurityTransactionManager(null, securities);
+
+            var symbol = Symbol.Create(ticker, securityType, market);
+            trackedOrder = new MarketOrder(symbol, 1m, DateTime.UtcNow)
+            {
+                Status = OrderStatus.Submitted
+            };
+            trackedOrder.BrokerId.Add("123456789");
+
+            var orderProcessor = new FakeOrderProcessor();
+            orderProcessor.AddOrder(trackedOrder);
+            transactions.SetOrderProcessor(orderProcessor);
+
+            var brokerageModel = new BinanceBrokerageModel(accountType);
+            var algorithm = new Mock<IAlgorithm>();
+            algorithm.Setup(a => a.Transactions).Returns(transactions);
+            algorithm.Setup(a => a.BrokerageModel).Returns(brokerageModel);
+            algorithm.Setup(a => a.Portfolio).Returns(new SecurityPortfolioManager(securities, transactions, algorithmSettings));
+            return algorithm.Object;
+        }
+
+        private static string BuildSpotFillJson(string orderId, string symbol, string price, string quantity)
+        {
+            return $@"{{
+                ""e"": ""executionReport"",
+                ""s"": ""{symbol}"",
+                ""S"": ""BUY"",
+                ""o"": ""MARKET"",
+                ""q"": ""{quantity}"",
+                ""p"": ""{price}"",
+                ""P"": ""0"",
+                ""x"": ""TRADE"",
+                ""X"": ""FILLED"",
+                ""i"": ""{orderId}"",
+                ""l"": ""{quantity}"",
+                ""z"": ""{quantity}"",
+                ""L"": ""{price}"",
+                ""n"": ""0"",
+                ""T"": 1700000000000,
+                ""t"": 1
+            }}";
+        }
+
+        private static string BuildFuturesFillJson(string orderId, string symbol, string price, string quantity)
+        {
+            return $@"{{
+                ""e"": ""ORDER_TRADE_UPDATE"",
+                ""o"": {{
+                    ""s"": ""{symbol}"",
+                    ""S"": ""BUY"",
+                    ""o"": ""MARKET"",
+                    ""q"": ""{quantity}"",
+                    ""p"": ""{price}"",
+                    ""sp"": ""0"",
+                    ""x"": ""TRADE"",
+                    ""X"": ""FILLED"",
+                    ""i"": ""{orderId}"",
+                    ""si"": ""0"",
+                    ""l"": ""{quantity}"",
+                    ""L"": ""{price}"",
+                    ""n"": ""0"",
+                    ""T"": 1700000000000,
+                    ""t"": 1
+                }}
+            }}";
+        }
+
+        private static void WaitUntil(Func<bool> predicate, string failureMessage)
+        {
+            var deadline = DateTime.UtcNow + WaitTimeout;
+            while (DateTime.UtcNow < deadline)
+            {
+                if (predicate())
+                {
+                    return;
+                }
+                Thread.Sleep(10);
+            }
+
+            Assert.Fail(failureMessage);
+        }
+
+        private static void UpdateMax(ref int target, int candidate)
+        {
+            int initial;
+            do
+            {
+                initial = Volatile.Read(ref target);
+                if (candidate <= initial)
+                {
+                    return;
+                }
+            }
+            while (Interlocked.CompareExchange(ref target, candidate, initial) != initial);
+        }
+
+        private sealed class TestBinanceBrokerage : BinanceBrokerage
+        {
+            private readonly IWebSocket _webSocket;
+            private readonly BinanceBaseRestApiClient _apiClient;
+
+            public TestBinanceBrokerage(
+                string dataWsUrl,
+                string orderWsUrl,
+                IAlgorithm algorithm,
+                string market,
+                IWebSocket webSocket,
+                BinanceBaseRestApiClient apiClient)
+                : base(market)
+            {
+                _webSocket = webSocket;
+                _apiClient = apiClient;
+                Initialize(dataWsUrl, orderWsUrl, "https://localhost", "key", "secret", algorithm, new AggregationManager(), null, market);
+            }
+
+            internal override IWebSocket CreateUserDataWebSocket() => _webSocket;
+
+            protected override BinanceBaseRestApiClient GetApiClient(ISymbolMapper symbolMapper, ISecurityProvider securityProvider,
+                string restApiUrl, string apiKey, string apiSecret, RateGate rateGate) => _apiClient;
+
+            public bool CurrentCrossMarginTimersRestored()
+            {
+                return CurrentReconnectTimerInterval == TimeSpan.FromHours(23.5)
+                    && CurrentKeepAliveTimerInterval == TimeSpan.FromHours(23.5);
+            }
+        }
+
+        private sealed class TestBinanceUSBrokerage : BinanceUSBrokerage
+        {
+            private readonly IWebSocket _webSocket;
+            private readonly BinanceBaseRestApiClient _apiClient;
+
+            public TestBinanceUSBrokerage(string wsUrl, IAlgorithm algorithm, IWebSocket webSocket, BinanceBaseRestApiClient apiClient)
+            {
+                _webSocket = webSocket;
+                _apiClient = apiClient;
+                Initialize(wsUrl, wsUrl, "https://localhost", "key", "secret", algorithm, new AggregationManager(), null, Market.BinanceUS);
+            }
+
+            internal override IWebSocket CreateUserDataWebSocket() => _webSocket;
+
+            protected override BinanceBaseRestApiClient GetApiClient(ISymbolMapper symbolMapper, ISecurityProvider securityProvider,
+                string restApiUrl, string apiKey, string apiSecret, RateGate rateGate) => _apiClient;
+        }
+
+        private sealed class TestBinanceFuturesBrokerage : BinanceFuturesBrokerage
+        {
+            private readonly IWebSocket _webSocket;
+            private readonly BinanceBaseRestApiClient _apiClient;
+
+            public TestBinanceFuturesBrokerage(string wsUrl, IAlgorithm algorithm, IWebSocket webSocket, BinanceBaseRestApiClient apiClient)
+            {
+                _webSocket = webSocket;
+                _apiClient = apiClient;
+                Initialize(wsUrl, wsUrl, "https://localhost", "key", "secret", algorithm, new AggregationManager(), null, Market.Binance);
+            }
+
+            internal override IWebSocket CreateUserDataWebSocket() => _webSocket;
+
+            protected override BinanceBaseRestApiClient GetApiClient(ISymbolMapper symbolMapper, ISecurityProvider securityProvider,
+                string restApiUrl, string apiKey, string apiSecret, RateGate rateGate) => _apiClient;
+        }
+
+        private sealed class TestBinanceCoinFuturesBrokerage : BinanceCoinFuturesBrokerage
+        {
+            private readonly IWebSocket _webSocket;
+            private readonly BinanceBaseRestApiClient _apiClient;
+
+            public TestBinanceCoinFuturesBrokerage(string wsUrl, IAlgorithm algorithm, IWebSocket webSocket, BinanceBaseRestApiClient apiClient)
+            {
+                _webSocket = webSocket;
+                _apiClient = apiClient;
+                Initialize(wsUrl, wsUrl, "https://localhost", "key", "secret", algorithm, new AggregationManager(), null, Market.Binance);
+            }
+
+            internal override IWebSocket CreateUserDataWebSocket() => _webSocket;
+
+            protected override BinanceBaseRestApiClient GetApiClient(ISymbolMapper symbolMapper, ISecurityProvider securityProvider,
+                string restApiUrl, string apiKey, string apiSecret, RateGate rateGate) => _apiClient;
+        }
+
+        private sealed class FakeRestApiClient : BinanceBaseRestApiClient
+        {
+            private int _createListenKeyCalls;
+            private int _sessionKeepAliveCalls;
+            private int _stopSessionCalls;
+
+            public int CreateListenKeyCalls => Volatile.Read(ref _createListenKeyCalls);
+            public int SessionKeepAliveCalls => Volatile.Read(ref _sessionKeepAliveCalls);
+            public int StopSessionCalls => Volatile.Read(ref _stopSessionCalls);
+
+            public Func<string> OnCreateListenKey { get; set; }
+            public Func<bool> OnSessionKeepAlive { get; set; }
+            public Action OnStopSession { get; set; }
+
+            public FakeRestApiClient()
+                : base(null, null, "key", "secret", "https://localhost", new RateGate(100, TimeSpan.FromSeconds(1)))
+            {
+            }
+
+            protected override JsonConverter CreateAccountConverter() => null;
+
+            public override BalanceEntry[] GetCashBalance() => Array.Empty<BalanceEntry>();
+
+            public override string CreateListenKey()
+            {
+                var call = Interlocked.Increment(ref _createListenKeyCalls);
+                return OnCreateListenKey != null ? OnCreateListenKey() : $"listen-key-{call}";
+            }
+
+            public override bool SessionKeepAlive()
+            {
+                Interlocked.Increment(ref _sessionKeepAliveCalls);
+                return OnSessionKeepAlive == null || OnSessionKeepAlive();
+            }
+
+            public override void StopSession()
+            {
+                Interlocked.Increment(ref _stopSessionCalls);
+                OnStopSession?.Invoke();
+            }
+        }
+
+        private sealed class FakeUserDataWebSocket : IWebSocket
+        {
+            private EventHandler _open;
+            private int _connectCount;
+            private int _closeCount;
+            private int _closeWhileNotOpenCount;
+            private volatile bool _isOpen;
+
+            public ConcurrentQueue<string> InitializedUrls { get; } = new();
+            public ConcurrentQueue<string> SentMessages { get; } = new();
+            public int ConnectCount => Volatile.Read(ref _connectCount);
+            public int CloseCount => Volatile.Read(ref _closeCount);
+            public int CloseWhileNotOpenCount => Volatile.Read(ref _closeWhileNotOpenCount);
+            public int OpenSubscriberCount => _open?.GetInvocationList().Length ?? 0;
+            public bool HasPendingAttempt { get; set; }
+            public Action OnConnect { get; set; }
+            public Action OnClose { get; set; }
+            public Action<string> OnSend { get; set; }
+
+            public bool IsOpen => _isOpen;
+
+            public event EventHandler<WebSocketMessage> Message;
+            public event EventHandler<WebSocketError> Error { add { } remove { } }
+            public event EventHandler<WebSocketCloseData> Closed;
+            public event EventHandler Open
+            {
+                add => _open += value;
+                remove => _open -= value;
+            }
+
+            public void Initialize(string url, string sessionToken = null)
+            {
+                InitializedUrls.Enqueue(url);
+            }
+
+            public void Send(string data)
+            {
+                SentMessages.Enqueue(data);
+                OnSend?.Invoke(data);
+            }
+
+            public void Connect()
+            {
+                Interlocked.Increment(ref _connectCount);
+                if (OnConnect != null)
+                {
+                    OnConnect();
+                    return;
+                }
+
+                SimulateOpen();
+            }
+
+            public void Close()
+            {
+                Interlocked.Increment(ref _closeCount);
+                if (!_isOpen)
+                {
+                    Interlocked.Increment(ref _closeWhileNotOpenCount);
+                }
+
+                OnClose?.Invoke();
+
+                var wasOpenOrPending = _isOpen || HasPendingAttempt;
+                _isOpen = false;
+                HasPendingAttempt = false;
+                if (wasOpenOrPending)
+                {
+                    Closed?.Invoke(this, new WebSocketCloseData(0, string.Empty, true));
+                }
+            }
+
+            public void SimulateOpen()
+            {
+                HasPendingAttempt = false;
+                _isOpen = true;
+                _open?.Invoke(this, EventArgs.Empty);
+            }
+
+            public void EmitTextMessage(string json)
+            {
+                Message?.Invoke(this, new WebSocketMessage(this, new WebSocketClientWrapper.TextMessage { Message = json }));
+            }
+        }
+    }
+}
