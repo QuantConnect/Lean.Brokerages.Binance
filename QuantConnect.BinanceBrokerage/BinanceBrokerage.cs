@@ -90,11 +90,13 @@ namespace QuantConnect.Brokerages.Binance
         private TimeSpan? _currentReconnectInterval;
         private bool _userStreamActive;
         private bool _workerRunning;
+        private bool _restartInProgress;
         private bool _pendingKeepAlive;
         private bool _pendingRestart;
         private bool _isRecovering;
         private bool _disposed;
         private int _connectInProgressCount;
+        private int _suppressStopSessionOnCloseCount;
         private int _keepAliveRetryCount;
         private int _restartRetryCount;
         private Lazy<BinanceBaseRestApiClient> _apiClientLazy;
@@ -261,9 +263,15 @@ namespace QuantConnect.Brokerages.Binance
             // as a result we don't need to connect user data stream if BinanceBrokerage is used as DQH only
             // or until Algorithm is actually initialized
             long generation;
-            bool wasActiveOutage;
+            bool wasActiveStream;
+            bool wasRecovering;
+            bool wasRestartInProgress;
             int previousRestartRetryCount;
-            bool workerRunning;
+            long? previousReconnectDueAtMs;
+            long? previousKeepAliveDueAtMs;
+            TimeSpan? previousReconnectInterval;
+            TimeSpan? previousKeepAliveInterval;
+            bool shouldUnblockWorker;
             lock (_userStreamStateLock)
             {
                 if (_disposed)
@@ -272,20 +280,28 @@ namespace QuantConnect.Brokerages.Binance
                 }
 
                 generation = ++_userStreamGeneration;
-                wasActiveOutage = _userStreamActive && _isRecovering;
+                wasActiveStream = _userStreamActive;
+                wasRecovering = _userStreamActive && _isRecovering;
+                wasRestartInProgress = _restartInProgress;
                 previousRestartRetryCount = _restartRetryCount;
+                previousReconnectDueAtMs = _reconnectDueAtMs;
+                previousKeepAliveDueAtMs = _keepAliveDueAtMs;
+                previousReconnectInterval = _currentReconnectInterval;
+                previousKeepAliveInterval = _currentKeepAliveInterval;
                 _userStreamActive = true;
                 _keepAliveRetryCount = 0;
                 _pendingKeepAlive = false;
                 _pendingRestart = false;
-                workerRunning = _workerRunning;
+                shouldUnblockWorker = _workerRunning && _connectInProgressCount > 0;
                 DisarmKeepAliveTimerLocked();
                 DisarmReconnectTimerLocked();
             }
 
-            if (workerRunning)
+            var socketDisrupted = wasRestartInProgress;
+            if (shouldUnblockWorker)
             {
                 // Unblock an invalidated maintenance worker waiting in ConnectSync
+                socketDisrupted = true;
                 TryCloseWebSocketSafely();
             }
 
@@ -296,6 +312,7 @@ namespace QuantConnect.Brokerages.Binance
                     return;
                 }
 
+                var connectAttempted = false;
                 try
                 {
                     string sessionId = null;
@@ -310,33 +327,114 @@ namespace QuantConnect.Brokerages.Binance
                         ListenKey = sessionId;
                     }
 
+                    if (wasActiveStream && !wasRecovering && !socketDisrupted)
+                    {
+                        // A peer-initiated drop may still have a wrapper reconnect in flight for the previous key;
+                        // close it without stopping the newly created SessionId before opening the replacement socket.
+                        socketDisrupted = true;
+                        TryCloseWebSocketSafely(suppressStopSession: sessionId != null);
+
+                        if (IsSessionInvalidated(generation))
+                        {
+                            return;
+                        }
+                    }
+
+                    connectAttempted = true;
+                    socketDisrupted = true;
                     ConnectUserDataWebSocket(sessionId);
                 }
-                catch
+                catch (Exception exception)
                 {
-                    TryCloseWebSocketSafely();
+                    if (connectAttempted)
+                    {
+                        TryCloseWebSocketSafely();
+                    }
 
+                    var emitDisconnected = false;
+                    TimeSpan? backoffRetryDelay = null;
                     lock (_userStreamStateLock)
                     {
                         if (!_disposed && _userStreamGeneration == generation)
                         {
-                            DisarmKeepAliveTimerLocked();
-                            if (wasActiveOutage)
+                            if (wasRecovering)
                             {
+                                DisarmKeepAliveTimerLocked();
                                 _userStreamActive = true;
                                 _isRecovering = true;
                                 _restartRetryCount = previousRestartRetryCount + 1;
-                                var retryDelay = GetReconnectBackoffDelay(
+                                backoffRetryDelay = GetReconnectBackoffDelay(
                                     _restartRetryCount,
                                     ReconnectRetryInitialDelay,
                                     ReconnectRetryMaxDelay);
-                                ArmReconnectTimerLocked(retryDelay, Environment.TickCount64);
+                                ArmReconnectTimerLocked(backoffRetryDelay.Value, Environment.TickCount64);
+                            }
+                            else if (wasActiveStream && !socketDisrupted)
+                            {
+                                // Failed before touching the socket (e.g. CreateListenKey threw while the wrapper is
+                                // still reopening a dropped socket): preserve the active stream and its timers.
+                                _userStreamActive = true;
+                                var nowMs = Environment.TickCount64;
+                                if (_reconnectTimer == null && _currentReconnectInterval == null)
+                                {
+                                    var reconnectDelay = GetRestoredTimerDelay(
+                                        previousReconnectInterval,
+                                        previousReconnectDueAtMs,
+                                        ReconnectInterval,
+                                        nowMs);
+                                    ArmReconnectTimerLocked(reconnectDelay, nowMs);
+                                }
+
+                                if (_keepAliveTimer == null && _currentKeepAliveInterval == null
+                                    && _connectionMode != BinanceConnectionMode.WsApiSignature
+                                    && previousKeepAliveInterval.HasValue)
+                                {
+                                    var keepAliveDelay = GetRestoredTimerDelay(
+                                        previousKeepAliveInterval,
+                                        previousKeepAliveDueAtMs,
+                                        GetNormalKeepAliveInterval(),
+                                        nowMs);
+                                    ArmKeepAliveTimerLocked(keepAliveDelay, nowMs);
+                                }
+                            }
+                            else if (wasActiveStream)
+                            {
+                                // The socket was closed/disrupted during an active stream and this connect failed;
+                                // report the outage and start capped exponential backoff retries.
+                                DisarmKeepAliveTimerLocked();
+                                emitDisconnected = !_isRecovering;
+                                _userStreamActive = true;
+                                _isRecovering = true;
+                                _restartRetryCount = previousRestartRetryCount + 1;
+                                backoffRetryDelay = GetReconnectBackoffDelay(
+                                    _restartRetryCount,
+                                    ReconnectRetryInitialDelay,
+                                    ReconnectRetryMaxDelay);
                             }
                             else
                             {
+                                DisarmKeepAliveTimerLocked();
                                 _userStreamActive = false;
                                 _restartRetryCount = 0;
                                 DisarmReconnectTimerLocked();
+                            }
+                        }
+                    }
+
+                    if (emitDisconnected)
+                    {
+                        var failureMessage = $"Binance user data stream connect failed: {exception.Message}";
+                        Log.Error(exception, $"BinanceBrokerage.Connect(): {failureMessage}");
+                        OnMessage(BrokerageMessageEvent.Disconnected($"{failureMessage}. Retrying..."));
+                    }
+
+                    if (wasActiveStream && !wasRecovering && socketDisrupted && backoffRetryDelay.HasValue)
+                    {
+                        lock (_userStreamStateLock)
+                        {
+                            if (!IsSessionInvalidatedLocked(generation) && !_pendingRestart)
+                            {
+                                ArmReconnectTimerLocked(backoffRetryDelay.Value, Environment.TickCount64);
                             }
                         }
                     }
@@ -982,7 +1080,7 @@ namespace QuantConnect.Brokerages.Binance
                 lock (_userStreamStateLock)
                 {
                     DisarmKeepAliveTimerLocked();
-                    apiClient = _initializedApiClient;
+                    apiClient = _suppressStopSessionOnCloseCount > 0 ? null : _initializedApiClient;
                 }
 
                 apiClient?.StopSession();
@@ -1333,6 +1431,7 @@ namespace QuantConnect.Brokerages.Binance
                             _pendingRestart = false;
                             _pendingKeepAlive = false;
                             _keepAliveRetryCount = 0;
+                            _restartInProgress = true;
                             DisarmKeepAliveTimerLocked();
                             DisarmReconnectTimerLocked();
                             runRestart = true;
@@ -1352,20 +1451,33 @@ namespace QuantConnect.Brokerages.Binance
                         apiClient = _initializedApiClient;
                     }
 
-                    lock (_userStreamExecutionLock)
+                    try
                     {
-                        if (IsSessionInvalidated(generation))
+                        lock (_userStreamExecutionLock)
                         {
-                            continue;
-                        }
+                            if (IsSessionInvalidated(generation))
+                            {
+                                continue;
+                            }
 
+                            if (runRestart)
+                            {
+                                RunUserStreamRestart(generation, apiClient);
+                            }
+                            else
+                            {
+                                RunUserStreamKeepAlive(generation, apiClient);
+                            }
+                        }
+                    }
+                    finally
+                    {
                         if (runRestart)
                         {
-                            RunUserStreamRestart(generation, apiClient);
-                        }
-                        else
-                        {
-                            RunUserStreamKeepAlive(generation, apiClient);
+                            lock (_userStreamStateLock)
+                            {
+                                _restartInProgress = false;
+                            }
                         }
                     }
                 }
@@ -1617,8 +1729,16 @@ namespace QuantConnect.Brokerages.Binance
             }
         }
 
-        private void TryCloseWebSocketSafely()
+        private void TryCloseWebSocketSafely(bool suppressStopSession = false)
         {
+            if (suppressStopSession)
+            {
+                lock (_userStreamStateLock)
+                {
+                    _suppressStopSessionOnCloseCount++;
+                }
+            }
+
             try
             {
                 WebSocket?.Close();
@@ -1626,6 +1746,16 @@ namespace QuantConnect.Brokerages.Binance
             catch (Exception exception)
             {
                 Log.Error(exception, "BinanceBrokerage.TryCloseWebSocketSafely(): Error closing user data websocket");
+            }
+            finally
+            {
+                if (suppressStopSession)
+                {
+                    lock (_userStreamStateLock)
+                    {
+                        _suppressStopSessionOnCloseCount--;
+                    }
+                }
             }
         }
 
@@ -1655,6 +1785,28 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             return keepAliveDueAtMs.HasValue && keepAliveDueAtMs.Value >= _reconnectDueAtMs.Value;
+        }
+
+        private static TimeSpan GetRestoredTimerDelay(
+            TimeSpan? previousInterval,
+            long? previousDueAtMs,
+            TimeSpan fallbackInterval,
+            long nowMs)
+        {
+            if (previousInterval == Timeout.InfiniteTimeSpan)
+            {
+                return Timeout.InfiniteTimeSpan;
+            }
+
+            if (previousDueAtMs.HasValue)
+            {
+                var remainingMs = previousDueAtMs.Value - nowMs;
+                return remainingMs > 0
+                    ? TimeSpan.FromMilliseconds(remainingMs)
+                    : TimeSpan.FromMilliseconds(1);
+            }
+
+            return previousInterval ?? fallbackInterval;
         }
 
         private TimeSpan GetNormalKeepAliveInterval()

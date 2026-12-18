@@ -484,7 +484,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
             finally
             {
                 serverCts.Cancel();
-                server.Stop();
+                server.Abort();
                 serverTask.Wait(TimeSpan.FromSeconds(2));
             }
         }
@@ -1248,6 +1248,11 @@ namespace QuantConnect.Brokerages.Binance.Tests
                                 stalledRequestArrived.Set();
                                 // Withhold HTTP 101 upgrade response to trigger ConnectSync() timeout on daily restart
                                 await releaseStalledHandshake.Task.ConfigureAwait(false);
+                                if (serverCts.IsCancellationRequested)
+                                {
+                                    context.Response.Abort();
+                                    return;
+                                }
                                 var stalledWs = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
                                 stalledWs.Dispose();
                                 return;
@@ -1374,9 +1379,9 @@ namespace QuantConnect.Brokerages.Binance.Tests
             }
             finally
             {
-                releaseStalledHandshake.TrySetResult(true);
                 serverCts.Cancel();
-                server.Stop();
+                releaseStalledHandshake.TrySetResult(true);
+                server.Abort();
                 serverTask.Wait(TimeSpan.FromSeconds(2));
             }
         }
@@ -1762,6 +1767,552 @@ namespace QuantConnect.Brokerages.Binance.Tests
             {
                 releaseCreate.Set();
                 brokerage.Dispose();
+            }
+        }
+
+        [Test]
+        public void FailedExplicitConnectInCreateListenKeyPreservesWrapperAutoReconnectAndDeliversFill()
+        {
+            var tcpListener = new TcpListener(IPAddress.Loopback, 0);
+            tcpListener.Start();
+            var port = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+            tcpListener.Stop();
+
+            using var server = new HttpListener();
+            server.Prefixes.Add($"http://127.0.0.1:{port}/");
+            server.Start();
+
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out var order, out _);
+            var fillPayload = BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "130.25", "0.6");
+            using var serverCts = new CancellationTokenSource();
+            var key1RequestCount = 0;
+            var releaseFirstClose = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var secondUpgradeArrived = new ManualResetEventSlim(false);
+            var releaseSecondUpgrade = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    HttpListenerContext context;
+                    try
+                    {
+                        context = await server.GetContextAsync().ConfigureAwait(false);
+                    }
+                    catch (HttpListenerException)
+                    {
+                        break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+
+                    var path = context.Request.Url.AbsolutePath;
+                    var attempt = path.EndsWith("/key-1", StringComparison.Ordinal)
+                        ? Interlocked.Increment(ref key1RequestCount)
+                        : 0;
+
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            if (attempt == 1)
+                            {
+                                var ws = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
+                                using (ws)
+                                {
+                                    await releaseFirstClose.Task.ConfigureAwait(false);
+                                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "peer drop", serverCts.Token).ConfigureAwait(false);
+                                }
+                                return;
+                            }
+
+                            if (attempt == 2)
+                            {
+                                secondUpgradeArrived.Set();
+                                // Hold the wrapper's automatic second upgrade for key-1 while explicit Connect() runs and fails
+                                await releaseSecondUpgrade.Task.ConfigureAwait(false);
+                                if (serverCts.IsCancellationRequested)
+                                {
+                                    context.Response.Abort();
+                                    return;
+                                }
+                                var ws = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
+                                using (ws)
+                                {
+                                    var bytes = Encoding.UTF8.GetBytes(fillPayload);
+                                    await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, serverCts.Token).ConfigureAwait(false);
+
+                                    var buffer = new byte[1024];
+                                    while (ws.State == WebSocketState.Open && !serverCts.IsCancellationRequested)
+                                    {
+                                        var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), serverCts.Token).ConfigureAwait(false);
+                                        if (result.MessageType == WebSocketMessageType.Close)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // expected on shutdown
+                        }
+                    });
+                }
+            });
+
+            var restClient = new FakeRestApiClient();
+            var createCalls = 0;
+            var stopSessionCalls = 0;
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                if (call == 1)
+                {
+                    return "key-1";
+                }
+                throw new InvalidOperationException("simulated CreateListenKey failure on explicit Connect()");
+            };
+            restClient.OnStopSession = () => Interlocked.Increment(ref stopSessionCalls);
+
+            var wsBaseUrl = $"ws://127.0.0.1:{port}/ws";
+            using var fillReceived = new ManualResetEventSlim(false);
+            var fills = new ConcurrentQueue<OrderEvent>();
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+
+            try
+            {
+                using var brokerage = new TestBinanceBrokerage(
+                    wsBaseUrl,
+                    wsBaseUrl,
+                    algorithm,
+                    Market.BinanceUS,
+                    new WebSocketClientWrapper(),
+                    restClient)
+                {
+                    ReconnectInterval = TimeSpan.FromHours(23.5),
+                    StandardKeepAliveInterval = TimeSpan.FromMinutes(30)
+                };
+
+                brokerage.Message += (_, e) => messages.Enqueue(e);
+                brokerage.OrdersStatusChanged += (_, events) =>
+                {
+                    foreach (var orderEvent in events)
+                    {
+                        fills.Enqueue(orderEvent);
+                    }
+                    fillReceived.Set();
+                };
+
+                brokerage.GetCashBalance();
+                Assert.IsTrue(brokerage.IsConnected);
+
+                // Trigger a peer-initiated normal close and wait until the wrapper starts its automatic reconnect for key-1
+                releaseFirstClose.TrySetResult(true);
+                Assert.IsTrue(secondUpgradeArrived.Wait(WaitTimeout), "Wrapper did not start automatic reconnect upgrade for key-1.");
+                WaitUntil(() => !brokerage.IsConnected, "Brokerage remained connected after peer close.");
+
+                // Explicit Connect() fails in CreateListenKey() before starting a replacement socket
+                var ex = Assert.Throws<InvalidOperationException>(() => brokerage.Connect());
+                Assert.IsTrue(ex.Message.Contains("simulated CreateListenKey failure", StringComparison.Ordinal));
+
+                Assert.IsNotNull(brokerage.CurrentReconnectTimerInterval,
+                    "Daily reconnect timer must remain enabled when explicit Connect() fails before touching the socket.");
+                Assert.IsNotNull(brokerage.CurrentKeepAliveTimerInterval,
+                    "Keep-alive timer must remain enabled when explicit Connect() fails before touching the socket.");
+                Assert.AreEqual(0, Volatile.Read(ref stopSessionCalls),
+                    "Failed CreateListenKey() must not close the wrapper or stop the active listen-key session.");
+                Assert.AreEqual(0, messages.Count(m => m.Type == BrokerageMessageType.Disconnect));
+
+                // Accept the held upgrade for key-1 and deliver a fill on the reopened socket
+                releaseSecondUpgrade.TrySetResult(true);
+                WaitUntil(() => brokerage.IsConnected, "Wrapper's automatic reconnect for key-1 did not reopen.");
+                Assert.IsTrue(fillReceived.Wait(WaitTimeout), "Fill was not received after automatic reconnect reopened.");
+
+                Assert.IsNotNull(brokerage.CurrentReconnectTimerInterval);
+                var fillList = fills.ToList();
+                Assert.AreEqual(1, fillList.Count);
+                Assert.AreEqual(OrderStatus.Filled, fillList[0].Status);
+                Assert.AreEqual(130.25m, fillList[0].FillPrice);
+                Assert.AreEqual(0.6m, fillList[0].FillQuantity);
+            }
+            finally
+            {
+                serverCts.Cancel();
+                releaseFirstClose.TrySetResult(true);
+                releaseSecondUpgrade.TrySetResult(true);
+                server.Abort();
+                serverTask.Wait(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        [Test]
+        public void FailedExplicitConnectAfterDisruptingActiveStreamEmitsDisconnectAndRecoversWithRealWrapper()
+        {
+            var tcpListener = new TcpListener(IPAddress.Loopback, 0);
+            tcpListener.Start();
+            var port = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+            tcpListener.Stop();
+
+            using var server = new HttpListener();
+            server.Prefixes.Add($"http://127.0.0.1:{port}/");
+            server.Start();
+
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out var order, out _);
+            var fillPayload = BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "140.00", "0.8");
+            using var serverCts = new CancellationTokenSource();
+            var key1RequestCount = 0;
+            var releaseFirstClose = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var key1SecondUpgradeArrived = new ManualResetEventSlim(false);
+            var releaseStalledUpgrades = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    HttpListenerContext context;
+                    try
+                    {
+                        context = await server.GetContextAsync().ConfigureAwait(false);
+                    }
+                    catch (HttpListenerException)
+                    {
+                        break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+
+                    var path = context.Request.Url.AbsolutePath;
+                    var key1Attempt = path.EndsWith("/key-1", StringComparison.Ordinal)
+                        ? Interlocked.Increment(ref key1RequestCount)
+                        : 0;
+
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            if (key1Attempt == 1)
+                            {
+                                var ws = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
+                                using (ws)
+                                {
+                                    await releaseFirstClose.Task.ConfigureAwait(false);
+                                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "peer drop", serverCts.Token).ConfigureAwait(false);
+                                }
+                                return;
+                            }
+
+                            if (key1Attempt == 2)
+                            {
+                                key1SecondUpgradeArrived.Set();
+                                await releaseStalledUpgrades.Task.ConfigureAwait(false);
+                                if (serverCts.IsCancellationRequested)
+                                {
+                                    context.Response.Abort();
+                                    return;
+                                }
+                                var stalledWs = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
+                                stalledWs.Dispose();
+                                return;
+                            }
+
+                            if (path.EndsWith("/key-2", StringComparison.Ordinal))
+                            {
+                                // Stall explicit Connect()'s key-2 handshake so ConnectSync() times out
+                                await releaseStalledUpgrades.Task.ConfigureAwait(false);
+                                if (serverCts.IsCancellationRequested)
+                                {
+                                    context.Response.Abort();
+                                    return;
+                                }
+                                var stalledWs = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
+                                stalledWs.Dispose();
+                                return;
+                            }
+
+                            var recoveredWs = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
+                            using (recoveredWs)
+                            {
+                                if (path.EndsWith("/key-3", StringComparison.Ordinal))
+                                {
+                                    var bytes = Encoding.UTF8.GetBytes(fillPayload);
+                                    await recoveredWs.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, serverCts.Token).ConfigureAwait(false);
+                                }
+
+                                var buffer = new byte[1024];
+                                while (recoveredWs.State == WebSocketState.Open && !serverCts.IsCancellationRequested)
+                                {
+                                    var result = await recoveredWs.ReceiveAsync(new ArraySegment<byte>(buffer), serverCts.Token).ConfigureAwait(false);
+                                    if (result.MessageType == WebSocketMessageType.Close)
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // expected when stalled handshakes abort or server shuts down
+                        }
+                    });
+                }
+            });
+
+            var restClient = new FakeRestApiClient();
+            var createCalls = 0;
+            restClient.OnCreateListenKey = () => $"key-{Interlocked.Increment(ref createCalls)}";
+
+            var wsBaseUrl = $"ws://127.0.0.1:{port}/ws";
+            using var disconnectedEvent = new ManualResetEventSlim(false);
+            using var reconnectedEvent = new ManualResetEventSlim(false);
+            using var fillReceived = new ManualResetEventSlim(false);
+            var fills = new ConcurrentQueue<OrderEvent>();
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+
+            try
+            {
+                using var brokerage = new TestBinanceBrokerage(
+                    wsBaseUrl,
+                    wsBaseUrl,
+                    algorithm,
+                    Market.BinanceUS,
+                    new WebSocketClientWrapper(),
+                    restClient)
+                {
+                    ReconnectInterval = TimeSpan.FromHours(23.5),
+                    StandardKeepAliveInterval = Timeout.InfiniteTimeSpan,
+                    ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(40),
+                    ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(80)
+                };
+
+                var connectionTimeoutProp = typeof(BaseWebsocketsBrokerage)
+                    .GetProperty("ConnectionTimeout", BindingFlags.Instance | BindingFlags.NonPublic);
+                connectionTimeoutProp.SetValue(brokerage, 250);
+
+                brokerage.Message += (_, e) =>
+                {
+                    messages.Enqueue(e);
+                    if (e.Type == BrokerageMessageType.Disconnect)
+                    {
+                        disconnectedEvent.Set();
+                    }
+                    else if (e.Type == BrokerageMessageType.Reconnect)
+                    {
+                        reconnectedEvent.Set();
+                    }
+                };
+                brokerage.OrdersStatusChanged += (_, events) =>
+                {
+                    foreach (var orderEvent in events)
+                    {
+                        fills.Enqueue(orderEvent);
+                    }
+                    fillReceived.Set();
+                };
+
+                brokerage.GetCashBalance();
+                Assert.IsTrue(brokerage.IsConnected);
+
+                releaseFirstClose.TrySetResult(true);
+                Assert.IsTrue(key1SecondUpgradeArrived.Wait(WaitTimeout));
+                WaitUntil(() => !brokerage.IsConnected, "Brokerage remained connected after peer close.");
+
+                // Explicit Connect() gets key-2, closes the pending key-1 reconnect, then times out on key-2
+                Assert.Throws<TimeoutException>(() => brokerage.Connect());
+
+                // Outage must be reported and automatic backoff retry must recover on key-3 and deliver the fill
+                Assert.IsTrue(disconnectedEvent.Wait(WaitTimeout), "Expected Disconnect after explicit Connect() disrupted active stream and failed.");
+                Assert.IsTrue(reconnectedEvent.Wait(WaitTimeout), "Backoff retry did not recover on key-3.");
+                Assert.IsTrue(fillReceived.Wait(WaitTimeout), "Fill was not received after recovery on key-3.");
+                WaitUntil(() => brokerage.CurrentReconnectTimerInterval == TimeSpan.FromHours(23.5),
+                    "Daily reconnect interval was not restored after recovery.");
+
+                Assert.IsTrue(brokerage.IsConnected);
+                Assert.AreEqual(3, Volatile.Read(ref createCalls));
+                Assert.AreEqual(1, messages.Count(m => m.Type == BrokerageMessageType.Disconnect));
+                Assert.AreEqual(1, messages.Count(m => m.Type == BrokerageMessageType.Reconnect));
+                Assert.AreEqual(0, messages.Count(m => m.Type == BrokerageMessageType.Error));
+
+                var fillList = fills.ToList();
+                Assert.AreEqual(1, fillList.Count);
+                Assert.AreEqual(OrderStatus.Filled, fillList[0].Status);
+                Assert.AreEqual(140m, fillList[0].FillPrice);
+                Assert.AreEqual(0.8m, fillList[0].FillQuantity);
+            }
+            finally
+            {
+                serverCts.Cancel();
+                releaseFirstClose.TrySetResult(true);
+                releaseStalledUpgrades.TrySetResult(true);
+                server.Abort();
+                serverTask.Wait(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        [Test]
+        public void ExplicitConnectAfterPeerDropReplacesPendingReconnectWithoutStoppingNewSession()
+        {
+            var tcpListener = new TcpListener(IPAddress.Loopback, 0);
+            tcpListener.Start();
+            var port = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+            tcpListener.Stop();
+
+            using var server = new HttpListener();
+            server.Prefixes.Add($"http://127.0.0.1:{port}/");
+            server.Start();
+
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out var order, out _);
+            var fillPayload = BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "145.50", "0.3");
+            using var serverCts = new CancellationTokenSource();
+            var key1RequestCount = 0;
+            var releaseFirstClose = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var key1SecondUpgradeArrived = new ManualResetEventSlim(false);
+            var releaseStalledKey1Upgrade = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    HttpListenerContext context;
+                    try
+                    {
+                        context = await server.GetContextAsync().ConfigureAwait(false);
+                    }
+                    catch (HttpListenerException)
+                    {
+                        break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+
+                    var path = context.Request.Url.AbsolutePath;
+                    var key1Attempt = path.EndsWith("/key-1", StringComparison.Ordinal)
+                        ? Interlocked.Increment(ref key1RequestCount)
+                        : 0;
+
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            if (key1Attempt == 1)
+                            {
+                                var ws = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
+                                using (ws)
+                                {
+                                    await releaseFirstClose.Task.ConfigureAwait(false);
+                                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "peer drop", serverCts.Token).ConfigureAwait(false);
+                                }
+                                return;
+                            }
+
+                            if (key1Attempt == 2)
+                            {
+                                key1SecondUpgradeArrived.Set();
+                                await releaseStalledKey1Upgrade.Task.ConfigureAwait(false);
+                                if (serverCts.IsCancellationRequested)
+                                {
+                                    context.Response.Abort();
+                                    return;
+                                }
+                                var stalledWs = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
+                                stalledWs.Dispose();
+                                return;
+                            }
+
+                            var replacementWs = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
+                            using (replacementWs)
+                            {
+                                if (path.EndsWith("/key-2", StringComparison.Ordinal))
+                                {
+                                    var bytes = Encoding.UTF8.GetBytes(fillPayload);
+                                    await replacementWs.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, serverCts.Token).ConfigureAwait(false);
+                                }
+
+                                var buffer = new byte[1024];
+                                while (replacementWs.State == WebSocketState.Open && !serverCts.IsCancellationRequested)
+                                {
+                                    var result = await replacementWs.ReceiveAsync(new ArraySegment<byte>(buffer), serverCts.Token).ConfigureAwait(false);
+                                    if (result.MessageType == WebSocketMessageType.Close)
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // expected on shutdown
+                        }
+                    });
+                }
+            });
+
+            var restClient = new FakeRestApiClient();
+            var createCalls = 0;
+            restClient.OnCreateListenKey = () => $"key-{Interlocked.Increment(ref createCalls)}";
+
+            var wsBaseUrl = $"ws://127.0.0.1:{port}/ws";
+            using var fillReceived = new ManualResetEventSlim(false);
+            var fills = new ConcurrentQueue<OrderEvent>();
+
+            try
+            {
+                using var brokerage = new TestBinanceBrokerage(
+                    wsBaseUrl,
+                    wsBaseUrl,
+                    algorithm,
+                    Market.BinanceUS,
+                    new WebSocketClientWrapper(),
+                    restClient)
+                {
+                    ReconnectInterval = TimeSpan.FromHours(23.5),
+                    StandardKeepAliveInterval = TimeSpan.FromMinutes(30)
+                };
+
+                brokerage.OrdersStatusChanged += (_, events) =>
+                {
+                    foreach (var orderEvent in events)
+                    {
+                        fills.Enqueue(orderEvent);
+                    }
+                    fillReceived.Set();
+                };
+
+                brokerage.GetCashBalance();
+                Assert.IsTrue(brokerage.IsConnected);
+
+                releaseFirstClose.TrySetResult(true);
+                Assert.IsTrue(key1SecondUpgradeArrived.Wait(WaitTimeout));
+                WaitUntil(() => !brokerage.IsConnected, "Brokerage remained connected after peer close.");
+
+                // Explicit Connect() replaces the stalled key-1 reconnect with key-2 without stopping key-2's REST session
+                brokerage.Connect();
+                Assert.IsTrue(brokerage.IsConnected);
+                Assert.IsTrue(fillReceived.Wait(WaitTimeout), "Fill was not received on key-2.");
+                Assert.AreEqual(0, restClient.StopSessionCalls, "Replacing key-1 after CreateListenKey(key-2) must not call StopSession() on key-2.");
+                Assert.AreEqual(TimeSpan.FromHours(23.5), brokerage.CurrentReconnectTimerInterval);
+                Assert.AreEqual(TimeSpan.FromMinutes(30), brokerage.CurrentKeepAliveTimerInterval);
+
+                var fillList = fills.ToList();
+                Assert.AreEqual(1, fillList.Count);
+                Assert.AreEqual(OrderStatus.Filled, fillList[0].Status);
+                Assert.AreEqual(145.50m, fillList[0].FillPrice);
+                Assert.AreEqual(0.3m, fillList[0].FillQuantity);
+            }
+            finally
+            {
+                serverCts.Cancel();
+                releaseFirstClose.TrySetResult(true);
+                releaseStalledKey1Upgrade.TrySetResult(true);
+                server.Abort();
+                serverTask.Wait(TimeSpan.FromSeconds(2));
             }
         }
 
