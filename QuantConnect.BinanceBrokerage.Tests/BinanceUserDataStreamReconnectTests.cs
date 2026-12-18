@@ -83,10 +83,11 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             Assert.AreEqual(TimeSpan.FromHours(23.5), brokerage.ReconnectInterval);
             Assert.AreEqual(TimeSpan.FromMinutes(30), brokerage.StandardKeepAliveInterval);
+            Assert.AreEqual(TimeSpan.FromMinutes(55), brokerage.StandardKeepAliveExpirationWindow);
             Assert.AreEqual(TimeSpan.FromHours(23.5), brokerage.CrossMarginKeepAliveInterval);
-            Assert.AreEqual(
-                new[] { TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2) },
-                brokerage.KeepAliveRetryDelays);
+            Assert.AreEqual(TimeSpan.FromHours(24) - TimeSpan.FromMinutes(5), brokerage.CrossMarginKeepAliveExpirationWindow);
+            Assert.AreEqual(TimeSpan.FromSeconds(1), brokerage.KeepAliveRetryInitialDelay);
+            Assert.AreEqual(TimeSpan.FromSeconds(60), brokerage.KeepAliveRetryMaxDelay);
             Assert.AreEqual(TimeSpan.FromSeconds(1), brokerage.ReconnectRetryInitialDelay);
             Assert.AreEqual(TimeSpan.FromSeconds(60), brokerage.ReconnectRetryMaxDelay);
         }
@@ -509,7 +510,8 @@ namespace QuantConnect.Brokerages.Binance.Tests
             {
                 ReconnectInterval = Timeout.InfiniteTimeSpan,
                 StandardKeepAliveInterval = TimeSpan.FromMilliseconds(40),
-                KeepAliveRetryDelays = [TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(30)]
+                KeepAliveRetryInitialDelay = TimeSpan.FromMilliseconds(20),
+                KeepAliveRetryMaxDelay = TimeSpan.FromMilliseconds(60)
             };
 
             restClient.OnSessionKeepAlive = () =>
@@ -547,7 +549,329 @@ namespace QuantConnect.Brokerages.Binance.Tests
         }
 
         [Test]
-        public void KeepAliveEscalatesToRestartAfterTwoRetriesAndRecoversThroughBackoff()
+        public void KeepAliveKeepsOpenSocketAliveThroughProlongedFailuresWhileKeyRemainsValidAndDeliversFills()
+        {
+            var tcpListener = new TcpListener(IPAddress.Loopback, 0);
+            tcpListener.Start();
+            var port = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+            tcpListener.Stop();
+
+            using var server = new HttpListener();
+            server.Prefixes.Add($"http://127.0.0.1:{port}/");
+            server.Start();
+
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out var order, out _);
+            var fillPayload = BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "140.00", "0.75");
+            var connectedPaths = new ConcurrentQueue<string>();
+            var sendFillDuringOutage = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var serverCts = new CancellationTokenSource();
+
+            var serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    HttpListenerContext context;
+                    try
+                    {
+                        context = await server.GetContextAsync().ConfigureAwait(false);
+                    }
+                    catch (HttpListenerException)
+                    {
+                        break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+
+                    var path = context.Request.Url.AbsolutePath;
+                    connectedPaths.Enqueue(path);
+                    var wsContext = await context.AcceptWebSocketAsync(null).ConfigureAwait(false);
+                    _ = Task.Run(async () =>
+                    {
+                        using var ws = wsContext.WebSocket;
+                        try
+                        {
+                            await sendFillDuringOutage.Task.ConfigureAwait(false);
+                            if (ws.State == WebSocketState.Open && !serverCts.IsCancellationRequested)
+                            {
+                                var bytes = Encoding.UTF8.GetBytes(fillPayload);
+                                await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, serverCts.Token).ConfigureAwait(false);
+                            }
+
+                            var buffer = new byte[1024];
+                            while (ws.State == WebSocketState.Open && !serverCts.IsCancellationRequested)
+                            {
+                                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), serverCts.Token).ConfigureAwait(false);
+                                if (result.MessageType == WebSocketMessageType.Close)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // expected on shutdown
+                        }
+                    });
+                }
+            });
+
+            var restClient = new FakeRestApiClient();
+            var createCalls = 0;
+            var keepAliveCalls = 0;
+            var restRecovered = false;
+            var fifthFailureReached = new ManualResetEventSlim(false);
+            var keepAliveRecovered = new ManualResetEventSlim(false);
+
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                if (call == 1)
+                {
+                    return "key-1";
+                }
+                // During a REST outage CreateListenKey would also fail; an open stream with a valid key must not restart
+                throw new InvalidOperationException($"REST outage create key failure #{call}");
+            };
+
+            var wsBaseUrl = $"ws://127.0.0.1:{port}/ws";
+            var fills = new ConcurrentQueue<OrderEvent>();
+            var fillReceived = new ManualResetEventSlim(false);
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+
+            try
+            {
+                using var brokerage = new TestBinanceBrokerage(
+                    wsBaseUrl,
+                    wsBaseUrl,
+                    algorithm,
+                    Market.BinanceUS,
+                    new WebSocketClientWrapper(),
+                    restClient)
+                {
+                    ReconnectInterval = TimeSpan.FromHours(23.5),
+                    StandardKeepAliveInterval = TimeSpan.FromMilliseconds(40),
+                    // Keep production 55m StandardKeepAliveExpirationWindow default
+                    KeepAliveRetryInitialDelay = TimeSpan.FromMilliseconds(20),
+                    KeepAliveRetryMaxDelay = TimeSpan.FromMilliseconds(50)
+                };
+
+                restClient.OnSessionKeepAlive = () =>
+                {
+                    var call = Interlocked.Increment(ref keepAliveCalls);
+                    if (!Volatile.Read(ref restRecovered))
+                    {
+                        if (call == 5)
+                        {
+                            fifthFailureReached.Set();
+                        }
+                        if (call % 2 == 0)
+                        {
+                            throw new InvalidOperationException($"REST keep-alive outage #{call}");
+                        }
+                        return false;
+                    }
+
+                    brokerage.StandardKeepAliveInterval = TimeSpan.FromMinutes(30);
+                    keepAliveRecovered.Set();
+                    return true;
+                };
+
+                brokerage.Message += (_, e) => messages.Enqueue(e);
+                brokerage.OrdersStatusChanged += (_, events) =>
+                {
+                    foreach (var orderEvent in events)
+                    {
+                        fills.Enqueue(orderEvent);
+                    }
+                    fillReceived.Set();
+                };
+
+                brokerage.GetCashBalance();
+                Assert.IsTrue(brokerage.IsConnected);
+
+                // Wait well past 2 retries while REST stays unavailable
+                Assert.IsTrue(fifthFailureReached.Wait(WaitTimeout), "Keep-alive did not continue retrying while socket stayed open.");
+                Assert.IsTrue(brokerage.IsConnected, "Open user-data stream must stay connected while listen key is still valid.");
+                Assert.AreEqual(1, Volatile.Read(ref createCalls), "Valid open stream must not be restarted during transient REST outage.");
+
+                // Deliver a fill over the uninterrupted socket while keep-alive is still failing
+                sendFillDuringOutage.TrySetResult(true);
+                Assert.IsTrue(fillReceived.Wait(WaitTimeout), "Fill did not arrive on uninterrupted open stream during keep-alive outage.");
+
+                // Restore REST and verify keep-alive recovers in place without closing the socket
+                Volatile.Write(ref restRecovered, true);
+                Assert.IsTrue(keepAliveRecovered.Wait(WaitTimeout), "Keep-alive did not recover once REST returned.");
+                WaitUntil(() => brokerage.CurrentKeepAliveTimerInterval == TimeSpan.FromMinutes(30),
+                    "Normal keep-alive interval was not restored after prolonged failures recovered.");
+
+                Assert.IsTrue(brokerage.IsConnected);
+                Assert.AreEqual(1, Volatile.Read(ref createCalls));
+                Assert.AreEqual(new[] { "/ws/key-1" }, connectedPaths.ToArray());
+                Assert.GreaterOrEqual(Volatile.Read(ref keepAliveCalls), 6);
+
+                var messageList = messages.ToList();
+                Assert.GreaterOrEqual(messageList.Count(m => m.Type == BrokerageMessageType.Warning), 5);
+                Assert.AreEqual(0, messageList.Count(m => m.Type == BrokerageMessageType.Disconnect));
+                Assert.AreEqual(0, messageList.Count(m => m.Type == BrokerageMessageType.Reconnect));
+                Assert.AreEqual(0, messageList.Count(m => m.Type == BrokerageMessageType.Error));
+
+                var fillList = fills.ToList();
+                Assert.AreEqual(1, fillList.Count);
+                Assert.AreEqual(OrderStatus.Filled, fillList[0].Status);
+                Assert.AreEqual(140m, fillList[0].FillPrice);
+                Assert.AreEqual(0.75m, fillList[0].FillQuantity);
+            }
+            finally
+            {
+                serverCts.Cancel();
+                sendFillDuringOutage.TrySetResult(true);
+                server.Abort();
+                serverTask.Wait(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void KeepAliveEscalatesImmediatelyToRestartWhenSocketIsAlreadyDown(bool throwException)
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out var order, out _);
+
+            var keepAliveCalls = 0;
+            var createCalls = 0;
+            var restarted = new ManualResetEventSlim(false);
+
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                if (call >= 2)
+                {
+                    restarted.Set();
+                }
+                return $"key-{call}";
+            };
+
+            using var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm,
+                Market.BinanceUS,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromHours(23.5),
+                StandardKeepAliveInterval = TimeSpan.FromMilliseconds(50),
+                // Keep production 55m StandardKeepAliveExpirationWindow default; down socket must restart immediately
+                KeepAliveRetryInitialDelay = TimeSpan.FromSeconds(10),
+                KeepAliveRetryMaxDelay = TimeSpan.FromSeconds(60)
+            };
+
+            restClient.OnSessionKeepAlive = () =>
+            {
+                var call = Interlocked.Increment(ref keepAliveCalls);
+                if (call == 1)
+                {
+                    if (throwException)
+                    {
+                        throw new InvalidOperationException("keep-alive failed while socket down");
+                    }
+                    return false;
+                }
+                return true;
+            };
+
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+            brokerage.Message += (_, e) => messages.Enqueue(e);
+
+            brokerage.GetCashBalance();
+            Assert.IsTrue(brokerage.IsConnected);
+
+            // Simulate a peer-dropped socket (IsOpen == false without Closed) before keep-alive fires
+            brokerage.StandardKeepAliveInterval = TimeSpan.FromMinutes(30);
+            webSocket.SimulatePeerDrop();
+            Assert.IsFalse(webSocket.IsOpen);
+
+            Assert.IsTrue(restarted.Wait(WaitTimeout), "Keep-alive failure on a closed socket did not escalate immediately to restart.");
+            WaitUntil(() => brokerage.IsConnected
+                && brokerage.CurrentKeepAliveTimerInterval == TimeSpan.FromMinutes(30)
+                && brokerage.CurrentReconnectTimerInterval == TimeSpan.FromHours(23.5),
+                "Normal timers were not restored after restarting from a down socket.");
+
+            Assert.AreEqual(1, Volatile.Read(ref keepAliveCalls), "Expected immediate escalation on first failure when socket is down.");
+            Assert.AreEqual(2, Volatile.Read(ref createCalls));
+            Assert.AreEqual($"{BinanceUSWsUrl}/key-2", webSocket.InitializedUrls.Last());
+            Assert.AreEqual(1, messages.Count(m => m.Type == BrokerageMessageType.Warning));
+            Assert.AreEqual(0, messages.Count(m => m.Type == BrokerageMessageType.Error));
+
+            var fills = new List<OrderEvent>();
+            brokerage.OrdersStatusChanged += (_, events) => fills.AddRange(events);
+            webSocket.EmitTextMessage(BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "112.00", "0.5"));
+            Assert.AreEqual(1, fills.Count);
+            Assert.AreEqual(OrderStatus.Filled, fills[0].Status);
+        }
+
+        [Test]
+        public void KeepAliveClampsRetryDelayToExpirationDeadlineBeforeEscalating()
+        {
+            var webSocket = new FakeUserDataWebSocket();
+            var restClient = new FakeRestApiClient();
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out _, out _);
+
+            var keepAliveCalls = 0;
+            var createCalls = 0;
+            var restarted = new ManualResetEventSlim(false);
+
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                if (call >= 2)
+                {
+                    restarted.Set();
+                }
+                return $"key-{call}";
+            };
+
+            using var brokerage = new TestBinanceBrokerage(
+                BinanceUSWsUrl,
+                BinanceUSWsUrl,
+                algorithm,
+                Market.BinanceUS,
+                webSocket,
+                restClient)
+            {
+                ReconnectInterval = TimeSpan.FromHours(23.5),
+                StandardKeepAliveInterval = TimeSpan.FromMilliseconds(40),
+                StandardKeepAliveExpirationWindow = TimeSpan.FromMilliseconds(140),
+                // Backoff is far larger than the remaining expiration window; retry must clamp to the deadline
+                KeepAliveRetryInitialDelay = TimeSpan.FromSeconds(10),
+                KeepAliveRetryMaxDelay = TimeSpan.FromSeconds(60)
+            };
+
+            restClient.OnSessionKeepAlive = () =>
+            {
+                Interlocked.Increment(ref keepAliveCalls);
+                return false;
+            };
+
+            var stopwatch = Stopwatch.StartNew();
+            brokerage.GetCashBalance();
+            brokerage.StandardKeepAliveInterval = TimeSpan.FromMinutes(30);
+            brokerage.StandardKeepAliveExpirationWindow = TimeSpan.FromMinutes(55);
+
+            Assert.IsTrue(restarted.Wait(TimeSpan.FromSeconds(2)),
+                "Keep-alive retry delay overshot the expiration window instead of clamping to it.");
+            stopwatch.Stop();
+
+            Assert.Less(stopwatch.Elapsed, TimeSpan.FromSeconds(2));
+            Assert.GreaterOrEqual(Volatile.Read(ref keepAliveCalls), 2, "Expected at least one clamped retry at the expiration deadline before restarting.");
+            Assert.AreEqual(2, Volatile.Read(ref createCalls));
+        }
+
+        [Test]
+        public void KeepAliveEscalatesToRestartWhenKeyNearsExpirationAndRecoversThroughBackoff()
         {
             var webSocket = new FakeUserDataWebSocket();
             var restClient = new FakeRestApiClient();
@@ -595,7 +919,9 @@ namespace QuantConnect.Brokerages.Binance.Tests
             {
                 ReconnectInterval = TimeSpan.FromHours(23.5),
                 StandardKeepAliveInterval = TimeSpan.FromMilliseconds(40),
-                KeepAliveRetryDelays = [TimeSpan.FromMilliseconds(15), TimeSpan.FromMilliseconds(20)],
+                StandardKeepAliveExpirationWindow = TimeSpan.FromMilliseconds(180),
+                KeepAliveRetryInitialDelay = TimeSpan.FromMilliseconds(20),
+                KeepAliveRetryMaxDelay = TimeSpan.FromMilliseconds(60),
                 ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(20),
                 ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(60)
             };
@@ -607,6 +933,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 if (e.Type == BrokerageMessageType.Reconnect)
                 {
                     brokerage.StandardKeepAliveInterval = TimeSpan.FromMinutes(30);
+                    brokerage.StandardKeepAliveExpirationWindow = TimeSpan.FromMinutes(55);
                     recoveredEvent.Set();
                 }
             };
@@ -617,12 +944,13 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 && brokerage.CurrentReconnectTimerInterval == TimeSpan.FromHours(23.5),
                 "Normal intervals were not restored after keep-alive escalated restart.");
 
-            Assert.AreEqual(3, Volatile.Read(ref keepAliveCalls), "Expected initial keep-alive plus two retries before restarting.");
+            Assert.GreaterOrEqual(Volatile.Read(ref keepAliveCalls), 3,
+                "Expected keep-alive retries while key remained valid before escalating near expiration.");
             Assert.AreEqual(4, Volatile.Read(ref createCalls));
             Assert.AreEqual($"{BinanceUSWsUrl}/key-4", webSocket.InitializedUrls.Last());
 
             var messageList = messages.ToList();
-            Assert.AreEqual(3, messageList.Count(m => m.Type == BrokerageMessageType.Warning));
+            Assert.AreEqual(Volatile.Read(ref keepAliveCalls), messageList.Count(m => m.Type == BrokerageMessageType.Warning));
             Assert.AreEqual(1, messageList.Count(m => m.Type == BrokerageMessageType.Disconnect));
             Assert.AreEqual(1, messageList.Count(m => m.Type == BrokerageMessageType.Reconnect));
             Assert.AreEqual(0, messageList.Count(m => m.Type == BrokerageMessageType.Error));
@@ -736,7 +1064,9 @@ namespace QuantConnect.Brokerages.Binance.Tests
             {
                 ReconnectInterval = TimeSpan.FromHours(23.5),
                 CrossMarginKeepAliveInterval = TimeSpan.FromMilliseconds(40),
-                KeepAliveRetryDelays = [TimeSpan.FromMilliseconds(15), TimeSpan.FromMilliseconds(20)],
+                CrossMarginKeepAliveExpirationWindow = TimeSpan.FromMilliseconds(160),
+                KeepAliveRetryInitialDelay = TimeSpan.FromMilliseconds(20),
+                KeepAliveRetryMaxDelay = TimeSpan.FromMilliseconds(60),
                 ReconnectRetryInitialDelay = TimeSpan.FromMilliseconds(20),
                 ReconnectRetryMaxDelay = TimeSpan.FromMilliseconds(60)
             };
@@ -752,6 +1082,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 if (Volatile.Read(ref createCalls) >= 2 && payload.Contains("margin-token-2", StringComparison.Ordinal))
                 {
                     brokerage.CrossMarginKeepAliveInterval = TimeSpan.FromHours(23.5);
+                    brokerage.CrossMarginKeepAliveExpirationWindow = TimeSpan.FromHours(24) - TimeSpan.FromMinutes(5);
                     sendFailDuringKeepAlive = false;
                     restartCompleted.Set();
                 }
@@ -765,9 +1096,9 @@ namespace QuantConnect.Brokerages.Binance.Tests
             WaitUntil(() => brokerage.CurrentCrossMarginTimersRestored(),
                 "Cross Margin normal timers were not restored.");
 
-            Assert.AreEqual(3, Volatile.Read(ref keepAliveCalls));
+            Assert.GreaterOrEqual(Volatile.Read(ref keepAliveCalls), 3);
             Assert.AreEqual(2, Volatile.Read(ref createCalls));
-            Assert.AreEqual(3, messages.Count(m => m.Type == BrokerageMessageType.Warning));
+            Assert.AreEqual(Volatile.Read(ref keepAliveCalls), messages.Count(m => m.Type == BrokerageMessageType.Warning));
             Assert.AreEqual(0, messages.Count(m => m.Type == BrokerageMessageType.Disconnect));
             Assert.AreEqual(0, messages.Count(m => m.Type == BrokerageMessageType.Reconnect));
 
@@ -2862,6 +3193,11 @@ namespace QuantConnect.Brokerages.Binance.Tests
                 HasPendingAttempt = false;
                 _isOpen = true;
                 _open?.Invoke(this, EventArgs.Empty);
+            }
+
+            public void SimulatePeerDrop()
+            {
+                _isOpen = false;
             }
 
             public void EmitTextMessage(string json)

@@ -61,17 +61,18 @@ namespace QuantConnect.Brokerages.Binance
         // User data streams expire after 60 minutes; Binance recommends a keep-alive ping every 30 minutes.
         // Source: https://github.com/binance-exchange/binance-official-api-docs/blob/master/user-data-stream.md#pingkeep-alive-a-listenkey
         private static readonly TimeSpan DefaultStandardKeepAliveInterval = TimeSpan.FromMinutes(30);
+        // Escalate failed keep-alive refreshes to a full stream restart 5 minutes before the 60-minute listen key expires.
+        private static readonly TimeSpan DefaultStandardKeepAliveExpirationWindow = TimeSpan.FromMinutes(55);
         // Margin account listen tokens are valid for 24 hours.
         // Source: https://developers.binance.com/docs/margin_trading/trade-data-stream#description
         private static readonly TimeSpan DefaultCrossMarginKeepAliveInterval = TimeSpan.FromHours(23.5);
+        // Escalate failed Cross Margin token refreshes 5 minutes before the 24-hour listen token expires.
+        private static readonly TimeSpan DefaultCrossMarginKeepAliveExpirationWindow = TimeSpan.FromHours(24) - TimeSpan.FromMinutes(5);
         // A single connection to stream.binance.com is only valid for 24 hours; restart at 23.5 hours.
         // Source: https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#general-wss-information
         private static readonly TimeSpan DefaultReconnectInterval = TimeSpan.FromHours(23.5);
-        private static readonly TimeSpan[] DefaultKeepAliveRetryDelays =
-        [
-            TimeSpan.FromSeconds(1),
-            TimeSpan.FromSeconds(2)
-        ];
+        private static readonly TimeSpan DefaultKeepAliveRetryInitialDelay = TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan DefaultKeepAliveRetryMaxDelay = TimeSpan.FromSeconds(60);
         private static readonly TimeSpan DefaultReconnectRetryInitialDelay = TimeSpan.FromSeconds(1);
         private static readonly TimeSpan DefaultReconnectRetryMaxDelay = TimeSpan.FromSeconds(60);
 
@@ -87,6 +88,7 @@ namespace QuantConnect.Brokerages.Binance
         private long? _keepAliveDueAtMs;
         private long? _reconnectDueAtMs;
         private long? _activeKeepAliveDeadlineMs;
+        private long? _activeKeepAliveExpirationDeadlineMs;
         private long? _activeReconnectDeadlineMs;
         private TimeSpan? _currentKeepAliveInterval;
         private TimeSpan? _currentReconnectInterval;
@@ -141,8 +143,11 @@ namespace QuantConnect.Brokerages.Binance
 
         internal TimeSpan ReconnectInterval { get; set; } = DefaultReconnectInterval;
         internal TimeSpan StandardKeepAliveInterval { get; set; } = DefaultStandardKeepAliveInterval;
+        internal TimeSpan StandardKeepAliveExpirationWindow { get; set; } = DefaultStandardKeepAliveExpirationWindow;
         internal TimeSpan CrossMarginKeepAliveInterval { get; set; } = DefaultCrossMarginKeepAliveInterval;
-        internal TimeSpan[] KeepAliveRetryDelays { get; set; } = DefaultKeepAliveRetryDelays;
+        internal TimeSpan CrossMarginKeepAliveExpirationWindow { get; set; } = DefaultCrossMarginKeepAliveExpirationWindow;
+        internal TimeSpan KeepAliveRetryInitialDelay { get; set; } = DefaultKeepAliveRetryInitialDelay;
+        internal TimeSpan KeepAliveRetryMaxDelay { get; set; } = DefaultKeepAliveRetryMaxDelay;
         internal TimeSpan ReconnectRetryInitialDelay { get; set; } = DefaultReconnectRetryInitialDelay;
         internal TimeSpan ReconnectRetryMaxDelay { get; set; } = DefaultReconnectRetryMaxDelay;
 
@@ -361,6 +366,7 @@ namespace QuantConnect.Brokerages.Binance
                                 {
                                     DisarmKeepAliveTimerLocked();
                                     _activeKeepAliveDeadlineMs = null;
+                                    _activeKeepAliveExpirationDeadlineMs = null;
                                     _activeReconnectDeadlineMs = null;
                                     _userStreamActive = true;
                                     _isRecovering = true;
@@ -399,6 +405,7 @@ namespace QuantConnect.Brokerages.Binance
                                     // report the outage and start capped exponential backoff retries.
                                     DisarmKeepAliveTimerLocked();
                                     _activeKeepAliveDeadlineMs = null;
+                                    _activeKeepAliveExpirationDeadlineMs = null;
                                     _activeReconnectDeadlineMs = null;
                                     emitDisconnected = !_isRecovering;
                                     _userStreamActive = true;
@@ -413,6 +420,7 @@ namespace QuantConnect.Brokerages.Binance
                                 {
                                     DisarmKeepAliveTimerLocked();
                                     _activeKeepAliveDeadlineMs = null;
+                                    _activeKeepAliveExpirationDeadlineMs = null;
                                     _activeReconnectDeadlineMs = null;
                                     _userStreamActive = false;
                                     _restartRetryCount = 0;
@@ -1044,6 +1052,7 @@ namespace QuantConnect.Brokerages.Binance
                                 _initializedApiClient = null;
                                 _userStreamActive = false;
                                 _activeKeepAliveDeadlineMs = null;
+                                _activeKeepAliveExpirationDeadlineMs = null;
                                 _activeReconnectDeadlineMs = null;
                                 DisarmKeepAliveTimerLocked();
                                 DisarmReconnectTimerLocked();
@@ -1565,18 +1574,22 @@ namespace QuantConnect.Brokerages.Binance
                     _keepAliveRetryCount = 0;
                     if (!_pendingRestart)
                     {
-                        ArmKeepAliveTimerLocked(GetNormalKeepAliveInterval(), Environment.TickCount64);
+                        var nowMs = Environment.TickCount64;
+                        ArmKeepAliveTimerLocked(GetNormalKeepAliveInterval(), nowMs);
                         _activeKeepAliveDeadlineMs = _keepAliveDueAtMs;
+                        _activeKeepAliveExpirationDeadlineMs = GetDeadlineMs(nowMs, GetKeepAliveExpirationWindow());
                     }
                 }
 
                 return;
             }
 
+            var socketOpen = WebSocket?.IsOpen == true;
+            var failureNowMs = Environment.TickCount64;
             int attemptNumber;
-            int totalAttempts;
             TimeSpan? retryDelay = null;
             var escalateToRestart = false;
+            string escalationReason = null;
             lock (_userStreamStateLock)
             {
                 if (IsSessionInvalidatedLocked(generation))
@@ -1590,24 +1603,46 @@ namespace QuantConnect.Brokerages.Binance
                     return;
                 }
 
-                var retryDelays = KeepAliveRetryDelays ?? Array.Empty<TimeSpan>();
                 attemptNumber = _keepAliveRetryCount + 1;
-                totalAttempts = retryDelays.Length + 1;
-                if (_keepAliveRetryCount < retryDelays.Length)
-                {
-                    retryDelay = retryDelays[_keepAliveRetryCount];
-                    _keepAliveRetryCount++;
-                }
-                else
+                var remainingUntilEscalationMs = _activeKeepAliveExpirationDeadlineMs.HasValue
+                    ? _activeKeepAliveExpirationDeadlineMs.Value - failureNowMs
+                    : (long?)null;
+
+                if (!socketOpen)
                 {
                     _keepAliveRetryCount = 0;
                     escalateToRestart = true;
+                    escalationReason = "WebSocket is not open";
+                }
+                else if (remainingUntilEscalationMs.HasValue && remainingUntilEscalationMs.Value <= 0)
+                {
+                    _keepAliveRetryCount = 0;
+                    escalateToRestart = true;
+                    escalationReason = "Listen key is nearing expiration";
+                }
+                else
+                {
+                    // Keep the working socket open while the listen key remains valid and retry with capped backoff
+                    _keepAliveRetryCount++;
+                    var backoffDelay = GetReconnectBackoffDelay(
+                        _keepAliveRetryCount,
+                        KeepAliveRetryInitialDelay,
+                        KeepAliveRetryMaxDelay);
+                    if (remainingUntilEscalationMs.HasValue)
+                    {
+                        var remainingDelay = TimeSpan.FromMilliseconds(remainingUntilEscalationMs.Value);
+                        retryDelay = backoffDelay < remainingDelay ? backoffDelay : remainingDelay;
+                    }
+                    else
+                    {
+                        retryDelay = backoffDelay;
+                    }
                 }
             }
 
             var message = retryDelay.HasValue
-                ? $"Binance user data stream refresh failed during {phase} (attempt {attemptNumber}/{totalAttempts}): {failureCause}. Retrying in {retryDelay.Value.TotalSeconds.ToStringInvariant()}s."
-                : $"Binance user data stream refresh failed during {phase} (attempt {attemptNumber}/{totalAttempts}): {failureCause}. Restarting user data stream.";
+                ? $"Binance user data stream refresh failed during {phase} (attempt {attemptNumber}): {failureCause}. Retrying in {retryDelay.Value.TotalSeconds.ToStringInvariant()}s."
+                : $"Binance user data stream refresh failed during {phase} (attempt {attemptNumber}): {failureCause}. {escalationReason}; restarting user data stream.";
 
             if (failureException != null)
             {
@@ -1710,6 +1745,7 @@ namespace QuantConnect.Brokerages.Binance
                 _restartRetryCount++;
                 retryDelay = GetReconnectBackoffDelay(_restartRetryCount, ReconnectRetryInitialDelay, ReconnectRetryMaxDelay);
                 _activeKeepAliveDeadlineMs = null;
+                _activeKeepAliveExpirationDeadlineMs = null;
                 _activeReconnectDeadlineMs = null;
                 DisarmKeepAliveTimerLocked();
             }
@@ -1747,6 +1783,7 @@ namespace QuantConnect.Brokerages.Binance
                 _keepAliveRetryCount = 0;
                 _restartRetryCount = 0;
                 _activeKeepAliveDeadlineMs = null;
+                _activeKeepAliveExpirationDeadlineMs = null;
                 _activeReconnectDeadlineMs = null;
                 DisarmKeepAliveTimerLocked();
                 DisarmReconnectTimerLocked();
@@ -1836,6 +1873,24 @@ namespace QuantConnect.Brokerages.Binance
                 : StandardKeepAliveInterval;
         }
 
+        private TimeSpan GetKeepAliveExpirationWindow()
+        {
+            return _connectionMode == BinanceConnectionMode.CrossMarginToken
+                ? CrossMarginKeepAliveExpirationWindow
+                : StandardKeepAliveExpirationWindow;
+        }
+
+        private static long? GetDeadlineMs(long nowMs, TimeSpan window)
+        {
+            if (window == Timeout.InfiniteTimeSpan)
+            {
+                return null;
+            }
+
+            var windowMs = window > TimeSpan.Zero ? (long)Math.Ceiling(window.TotalMilliseconds) : 0L;
+            return nowMs + windowMs;
+        }
+
         private void ArmNormalUserStreamTimersLocked()
         {
             var nowMs = Environment.TickCount64;
@@ -1845,10 +1900,12 @@ namespace QuantConnect.Brokerages.Binance
             {
                 ArmKeepAliveTimerLocked(GetNormalKeepAliveInterval(), nowMs);
                 _activeKeepAliveDeadlineMs = _keepAliveDueAtMs;
+                _activeKeepAliveExpirationDeadlineMs = GetDeadlineMs(nowMs, GetKeepAliveExpirationWindow());
             }
             else
             {
                 _activeKeepAliveDeadlineMs = null;
+                _activeKeepAliveExpirationDeadlineMs = null;
                 DisarmKeepAliveTimerLocked();
             }
         }
