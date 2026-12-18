@@ -86,6 +86,8 @@ namespace QuantConnect.Brokerages.Binance
         private long _reconnectTimerArmId;
         private long? _keepAliveDueAtMs;
         private long? _reconnectDueAtMs;
+        private long? _activeKeepAliveDeadlineMs;
+        private long? _activeReconnectDeadlineMs;
         private TimeSpan? _currentKeepAliveInterval;
         private TimeSpan? _currentReconnectInterval;
         private bool _userStreamActive;
@@ -96,6 +98,7 @@ namespace QuantConnect.Brokerages.Binance
         private bool _isRecovering;
         private bool _disposed;
         private int _connectInProgressCount;
+        private int _explicitConnectInProgressCount;
         private int _suppressStopSessionOnCloseCount;
         private int _keepAliveRetryCount;
         private int _restartRetryCount;
@@ -267,10 +270,7 @@ namespace QuantConnect.Brokerages.Binance
             bool wasRecovering;
             bool wasRestartInProgress;
             int previousRestartRetryCount;
-            long? previousReconnectDueAtMs;
-            long? previousKeepAliveDueAtMs;
-            TimeSpan? previousReconnectInterval;
-            TimeSpan? previousKeepAliveInterval;
+            int previousKeepAliveRetryCount;
             bool shouldUnblockWorker;
             lock (_userStreamStateLock)
             {
@@ -284,10 +284,8 @@ namespace QuantConnect.Brokerages.Binance
                 wasRecovering = _userStreamActive && _isRecovering;
                 wasRestartInProgress = _restartInProgress;
                 previousRestartRetryCount = _restartRetryCount;
-                previousReconnectDueAtMs = _reconnectDueAtMs;
-                previousKeepAliveDueAtMs = _keepAliveDueAtMs;
-                previousReconnectInterval = _currentReconnectInterval;
-                previousKeepAliveInterval = _currentKeepAliveInterval;
+                previousKeepAliveRetryCount = _keepAliveRetryCount;
+                _explicitConnectInProgressCount++;
                 _userStreamActive = true;
                 _keepAliveRetryCount = 0;
                 _pendingKeepAlive = false;
@@ -297,152 +295,162 @@ namespace QuantConnect.Brokerages.Binance
                 DisarmReconnectTimerLocked();
             }
 
-            var socketDisrupted = wasRestartInProgress;
-            if (shouldUnblockWorker)
+            try
             {
-                // Unblock an invalidated maintenance worker waiting in ConnectSync
-                socketDisrupted = true;
-                TryCloseWebSocketSafely();
-            }
-
-            lock (_userStreamExecutionLock)
-            {
-                if (IsSessionInvalidated(generation))
+                var socketDisrupted = wasRestartInProgress;
+                if (shouldUnblockWorker)
                 {
-                    return;
-                }
-
-                var connectAttempted = false;
-                try
-                {
-                    string sessionId = null;
-                    if (_connectionMode != BinanceConnectionMode.WsApiSignature)
-                    {
-                        sessionId = ApiClient.CreateListenKey();
-                        if (IsSessionInvalidated(generation))
-                        {
-                            return;
-                        }
-
-                        ListenKey = sessionId;
-                    }
-
-                    if (wasActiveStream && !wasRecovering && !socketDisrupted)
-                    {
-                        // A peer-initiated drop may still have a wrapper reconnect in flight for the previous key;
-                        // close it without stopping the newly created SessionId before opening the replacement socket.
-                        socketDisrupted = true;
-                        TryCloseWebSocketSafely(suppressStopSession: sessionId != null);
-
-                        if (IsSessionInvalidated(generation))
-                        {
-                            return;
-                        }
-                    }
-
-                    connectAttempted = true;
+                    // Unblock an invalidated maintenance worker waiting in ConnectSync
                     socketDisrupted = true;
-                    ConnectUserDataWebSocket(sessionId);
+                    TryCloseWebSocketSafely();
                 }
-                catch (Exception exception)
+
+                lock (_userStreamExecutionLock)
                 {
-                    if (connectAttempted)
+                    if (IsSessionInvalidated(generation))
                     {
-                        TryCloseWebSocketSafely();
+                        return;
                     }
 
-                    var emitDisconnected = false;
-                    TimeSpan? backoffRetryDelay = null;
-                    lock (_userStreamStateLock)
+                    var connectAttempted = false;
+                    try
                     {
-                        if (!_disposed && _userStreamGeneration == generation)
+                        string sessionId = null;
+                        if (_connectionMode != BinanceConnectionMode.WsApiSignature)
                         {
-                            if (wasRecovering)
+                            sessionId = ApiClient.CreateListenKey();
+                            if (IsSessionInvalidated(generation))
                             {
-                                DisarmKeepAliveTimerLocked();
-                                _userStreamActive = true;
-                                _isRecovering = true;
-                                _restartRetryCount = previousRestartRetryCount + 1;
-                                backoffRetryDelay = GetReconnectBackoffDelay(
-                                    _restartRetryCount,
-                                    ReconnectRetryInitialDelay,
-                                    ReconnectRetryMaxDelay);
-                                ArmReconnectTimerLocked(backoffRetryDelay.Value, Environment.TickCount64);
+                                return;
                             }
-                            else if (wasActiveStream && !socketDisrupted)
+
+                            ListenKey = sessionId;
+                        }
+
+                        if (wasActiveStream && !wasRecovering && !socketDisrupted)
+                        {
+                            // A peer-initiated drop may still have a wrapper reconnect in flight for the previous key;
+                            // close it without stopping the newly created SessionId before opening the replacement socket.
+                            socketDisrupted = true;
+                            TryCloseWebSocketSafely(suppressStopSession: sessionId != null);
+
+                            if (IsSessionInvalidated(generation))
                             {
-                                // Failed before touching the socket (e.g. CreateListenKey threw while the wrapper is
-                                // still reopening a dropped socket): preserve the active stream and its timers.
-                                _userStreamActive = true;
-                                var nowMs = Environment.TickCount64;
-                                if (_reconnectTimer == null && _currentReconnectInterval == null)
+                                return;
+                            }
+                        }
+
+                        connectAttempted = true;
+                        socketDisrupted = true;
+                        ConnectUserDataWebSocket(sessionId);
+                    }
+                    catch (Exception exception)
+                    {
+                        if (connectAttempted)
+                        {
+                            TryCloseWebSocketSafely();
+                        }
+
+                        var emitDisconnected = false;
+                        TimeSpan? backoffRetryDelay = null;
+                        lock (_userStreamStateLock)
+                        {
+                            if (!_disposed && _userStreamGeneration == generation)
+                            {
+                                if (wasRecovering)
                                 {
-                                    var reconnectDelay = GetRestoredTimerDelay(
-                                        previousReconnectInterval,
-                                        previousReconnectDueAtMs,
+                                    DisarmKeepAliveTimerLocked();
+                                    _activeKeepAliveDeadlineMs = null;
+                                    _activeReconnectDeadlineMs = null;
+                                    _userStreamActive = true;
+                                    _isRecovering = true;
+                                    _restartRetryCount = previousRestartRetryCount + 1;
+                                    backoffRetryDelay = GetReconnectBackoffDelay(
+                                        _restartRetryCount,
+                                        ReconnectRetryInitialDelay,
+                                        ReconnectRetryMaxDelay);
+                                    ArmReconnectTimerLocked(backoffRetryDelay.Value, Environment.TickCount64);
+                                }
+                                else if (wasActiveStream && !socketDisrupted)
+                                {
+                                    // Failed before touching the socket (e.g. CreateListenKey threw while the wrapper is
+                                    // still reopening a dropped socket): preserve the active stream and its earlier deadlines.
+                                    _userStreamActive = true;
+                                    _keepAliveRetryCount = previousKeepAliveRetryCount;
+                                    var nowMs = Environment.TickCount64;
+                                    var reconnectDelay = GetDelayUntilDeadline(
+                                        _activeReconnectDeadlineMs,
                                         ReconnectInterval,
                                         nowMs);
                                     ArmReconnectTimerLocked(reconnectDelay, nowMs);
-                                }
 
-                                if (_keepAliveTimer == null && _currentKeepAliveInterval == null
-                                    && _connectionMode != BinanceConnectionMode.WsApiSignature
-                                    && previousKeepAliveInterval.HasValue)
+                                    if (_connectionMode != BinanceConnectionMode.WsApiSignature)
+                                    {
+                                        var keepAliveDelay = GetDelayUntilDeadline(
+                                            _activeKeepAliveDeadlineMs,
+                                            GetNormalKeepAliveInterval(),
+                                            nowMs);
+                                        ArmKeepAliveTimerLocked(keepAliveDelay, nowMs);
+                                    }
+                                }
+                                else if (wasActiveStream)
                                 {
-                                    var keepAliveDelay = GetRestoredTimerDelay(
-                                        previousKeepAliveInterval,
-                                        previousKeepAliveDueAtMs,
-                                        GetNormalKeepAliveInterval(),
-                                        nowMs);
-                                    ArmKeepAliveTimerLocked(keepAliveDelay, nowMs);
+                                    // The socket was closed/disrupted during an active stream and this connect failed;
+                                    // report the outage and start capped exponential backoff retries.
+                                    DisarmKeepAliveTimerLocked();
+                                    _activeKeepAliveDeadlineMs = null;
+                                    _activeReconnectDeadlineMs = null;
+                                    emitDisconnected = !_isRecovering;
+                                    _userStreamActive = true;
+                                    _isRecovering = true;
+                                    _restartRetryCount = previousRestartRetryCount + 1;
+                                    backoffRetryDelay = GetReconnectBackoffDelay(
+                                        _restartRetryCount,
+                                        ReconnectRetryInitialDelay,
+                                        ReconnectRetryMaxDelay);
+                                }
+                                else
+                                {
+                                    DisarmKeepAliveTimerLocked();
+                                    _activeKeepAliveDeadlineMs = null;
+                                    _activeReconnectDeadlineMs = null;
+                                    _userStreamActive = false;
+                                    _restartRetryCount = 0;
+                                    DisarmReconnectTimerLocked();
                                 }
                             }
-                            else if (wasActiveStream)
-                            {
-                                // The socket was closed/disrupted during an active stream and this connect failed;
-                                // report the outage and start capped exponential backoff retries.
-                                DisarmKeepAliveTimerLocked();
-                                emitDisconnected = !_isRecovering;
-                                _userStreamActive = true;
-                                _isRecovering = true;
-                                _restartRetryCount = previousRestartRetryCount + 1;
-                                backoffRetryDelay = GetReconnectBackoffDelay(
-                                    _restartRetryCount,
-                                    ReconnectRetryInitialDelay,
-                                    ReconnectRetryMaxDelay);
-                            }
-                            else
-                            {
-                                DisarmKeepAliveTimerLocked();
-                                _userStreamActive = false;
-                                _restartRetryCount = 0;
-                                DisarmReconnectTimerLocked();
-                            }
                         }
-                    }
 
-                    if (emitDisconnected)
-                    {
-                        var failureMessage = $"Binance user data stream connect failed: {exception.Message}";
-                        Log.Error(exception, $"BinanceBrokerage.Connect(): {failureMessage}");
-                        OnMessage(BrokerageMessageEvent.Disconnected($"{failureMessage}. Retrying..."));
-                    }
-
-                    if (wasActiveStream && !wasRecovering && socketDisrupted && backoffRetryDelay.HasValue)
-                    {
-                        lock (_userStreamStateLock)
+                        if (emitDisconnected)
                         {
-                            if (!IsSessionInvalidatedLocked(generation) && !_pendingRestart)
+                            var failureMessage = $"Binance user data stream connect failed: {exception.Message}";
+                            Log.Error(exception, $"BinanceBrokerage.Connect(): {failureMessage}");
+                            OnMessage(BrokerageMessageEvent.Disconnected($"{failureMessage}. Retrying..."));
+                        }
+
+                        if (wasActiveStream && !wasRecovering && socketDisrupted && backoffRetryDelay.HasValue)
+                        {
+                            lock (_userStreamStateLock)
                             {
-                                ArmReconnectTimerLocked(backoffRetryDelay.Value, Environment.TickCount64);
+                                if (!IsSessionInvalidatedLocked(generation) && !_pendingRestart)
+                                {
+                                    ArmReconnectTimerLocked(backoffRetryDelay.Value, Environment.TickCount64);
+                                }
                             }
                         }
+
+                        throw;
                     }
 
-                    throw;
+                    CompleteUserStreamConnect(generation);
                 }
-
-                CompleteUserStreamConnect(generation);
+            }
+            finally
+            {
+                lock (_userStreamStateLock)
+                {
+                    _explicitConnectInProgressCount--;
+                }
             }
         }
 
@@ -1035,6 +1043,8 @@ namespace QuantConnect.Brokerages.Binance
                             {
                                 _initializedApiClient = null;
                                 _userStreamActive = false;
+                                _activeKeepAliveDeadlineMs = null;
+                                _activeReconnectDeadlineMs = null;
                                 DisarmKeepAliveTimerLocked();
                                 DisarmReconnectTimerLocked();
                             }
@@ -1066,11 +1076,20 @@ namespace QuantConnect.Brokerages.Binance
 
                 lock (_userStreamStateLock)
                 {
-                    if (_userStreamActive && !_disposed && !_isRecovering && _connectInProgressCount == 0
+                    if (_userStreamActive && !_disposed && !_isRecovering
+                        && _connectInProgressCount == 0
+                        && _explicitConnectInProgressCount == 0
+                        && !_workerRunning
+                        && !_pendingKeepAlive
                         && _connectionMode != BinanceConnectionMode.WsApiSignature
                         && _keepAliveTimer == null)
                     {
-                        ArmKeepAliveTimerLocked(GetNormalKeepAliveInterval(), Environment.TickCount64);
+                        var nowMs = Environment.TickCount64;
+                        var keepAliveDelay = GetDelayUntilDeadline(
+                            _activeKeepAliveDeadlineMs,
+                            GetNormalKeepAliveInterval(),
+                            nowMs);
+                        ArmKeepAliveTimerLocked(keepAliveDelay, nowMs);
                     }
                 }
             };
@@ -1547,6 +1566,7 @@ namespace QuantConnect.Brokerages.Binance
                     if (!_pendingRestart)
                     {
                         ArmKeepAliveTimerLocked(GetNormalKeepAliveInterval(), Environment.TickCount64);
+                        _activeKeepAliveDeadlineMs = _keepAliveDueAtMs;
                     }
                 }
 
@@ -1689,6 +1709,8 @@ namespace QuantConnect.Brokerages.Binance
                 _isRecovering = true;
                 _restartRetryCount++;
                 retryDelay = GetReconnectBackoffDelay(_restartRetryCount, ReconnectRetryInitialDelay, ReconnectRetryMaxDelay);
+                _activeKeepAliveDeadlineMs = null;
+                _activeReconnectDeadlineMs = null;
                 DisarmKeepAliveTimerLocked();
             }
 
@@ -1724,6 +1746,8 @@ namespace QuantConnect.Brokerages.Binance
                 _pendingRestart = false;
                 _keepAliveRetryCount = 0;
                 _restartRetryCount = 0;
+                _activeKeepAliveDeadlineMs = null;
+                _activeReconnectDeadlineMs = null;
                 DisarmKeepAliveTimerLocked();
                 DisarmReconnectTimerLocked();
             }
@@ -1787,26 +1811,22 @@ namespace QuantConnect.Brokerages.Binance
             return keepAliveDueAtMs.HasValue && keepAliveDueAtMs.Value >= _reconnectDueAtMs.Value;
         }
 
-        private static TimeSpan GetRestoredTimerDelay(
-            TimeSpan? previousInterval,
-            long? previousDueAtMs,
-            TimeSpan fallbackInterval,
-            long nowMs)
+        private static TimeSpan GetDelayUntilDeadline(long? deadlineMs, TimeSpan fallbackInterval, long nowMs)
         {
-            if (previousInterval == Timeout.InfiniteTimeSpan)
+            if (fallbackInterval == Timeout.InfiniteTimeSpan)
             {
                 return Timeout.InfiniteTimeSpan;
             }
 
-            if (previousDueAtMs.HasValue)
+            if (deadlineMs.HasValue)
             {
-                var remainingMs = previousDueAtMs.Value - nowMs;
+                var remainingMs = deadlineMs.Value - nowMs;
                 return remainingMs > 0
                     ? TimeSpan.FromMilliseconds(remainingMs)
-                    : TimeSpan.FromMilliseconds(1);
+                    : TimeSpan.Zero;
             }
 
-            return previousInterval ?? fallbackInterval;
+            return fallbackInterval;
         }
 
         private TimeSpan GetNormalKeepAliveInterval()
@@ -1820,12 +1840,15 @@ namespace QuantConnect.Brokerages.Binance
         {
             var nowMs = Environment.TickCount64;
             ArmReconnectTimerLocked(ReconnectInterval, nowMs);
+            _activeReconnectDeadlineMs = _reconnectDueAtMs;
             if (_connectionMode != BinanceConnectionMode.WsApiSignature)
             {
                 ArmKeepAliveTimerLocked(GetNormalKeepAliveInterval(), nowMs);
+                _activeKeepAliveDeadlineMs = _keepAliveDueAtMs;
             }
             else
             {
+                _activeKeepAliveDeadlineMs = null;
                 DisarmKeepAliveTimerLocked();
             }
         }

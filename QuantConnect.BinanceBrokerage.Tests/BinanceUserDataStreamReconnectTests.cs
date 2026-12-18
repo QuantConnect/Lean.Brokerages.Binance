@@ -2316,6 +2316,242 @@ namespace QuantConnect.Brokerages.Binance.Tests
             }
         }
 
+        [TestCase(true)]
+        [TestCase(false)]
+        public void FailedExplicitConnectAfterWrapperReopensPreservesOriginalKeepAliveDeadline(bool reopenAfterDeadline)
+        {
+            var tcpListener = new TcpListener(IPAddress.Loopback, 0);
+            tcpListener.Start();
+            var port = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+            tcpListener.Stop();
+
+            using var server = new HttpListener();
+            server.Prefixes.Add($"http://127.0.0.1:{port}/");
+            server.Start();
+
+            var algorithm = CreateAlgorithm(AccountType.Cash, Market.BinanceUS, out var order, out _);
+            var fillPayload = BuildSpotFillJson(order.BrokerId[0], "BTCUSDT", "150.00", "0.4");
+            using var serverCts = new CancellationTokenSource();
+            var key1RequestCount = 0;
+            var releaseFirstClose = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var secondUpgradeArrived = new ManualResetEventSlim(false);
+            var releaseSecondUpgrade = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    HttpListenerContext context;
+                    try
+                    {
+                        context = await server.GetContextAsync().ConfigureAwait(false);
+                    }
+                    catch (HttpListenerException)
+                    {
+                        break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+
+                    var path = context.Request.Url.AbsolutePath;
+                    var attempt = path.EndsWith("/key-1", StringComparison.Ordinal)
+                        ? Interlocked.Increment(ref key1RequestCount)
+                        : 0;
+
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            if (attempt == 1)
+                            {
+                                var ws = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
+                                using (ws)
+                                {
+                                    await releaseFirstClose.Task.ConfigureAwait(false);
+                                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "peer drop", serverCts.Token).ConfigureAwait(false);
+                                }
+                                return;
+                            }
+
+                            if (attempt == 2)
+                            {
+                                secondUpgradeArrived.Set();
+                                await releaseSecondUpgrade.Task.ConfigureAwait(false);
+                                if (serverCts.IsCancellationRequested)
+                                {
+                                    context.Response.Abort();
+                                    return;
+                                }
+
+                                var ws = (await context.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
+                                using (ws)
+                                {
+                                    var bytes = Encoding.UTF8.GetBytes(fillPayload);
+                                    await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, serverCts.Token).ConfigureAwait(false);
+
+                                    var buffer = new byte[1024];
+                                    while (ws.State == WebSocketState.Open && !serverCts.IsCancellationRequested)
+                                    {
+                                        var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), serverCts.Token).ConfigureAwait(false);
+                                        if (result.MessageType == WebSocketMessageType.Close)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // expected on shutdown
+                        }
+                    });
+                }
+            });
+
+            var restClient = new FakeRestApiClient();
+            var createCalls = 0;
+            using var createKey2Entered = new ManualResetEventSlim(false);
+            using var releaseCreateKey2 = new ManualResetEventSlim(false);
+            using var keepAliveRan = new ManualResetEventSlim(false);
+            var stopwatch = new Stopwatch();
+            long firstKeepAliveElapsedMs = -1;
+
+            restClient.OnCreateListenKey = () =>
+            {
+                var call = Interlocked.Increment(ref createCalls);
+                if (call == 1)
+                {
+                    return "key-1";
+                }
+
+                createKey2Entered.Set();
+                releaseCreateKey2.Wait(WaitTimeout);
+                throw new InvalidOperationException("simulated CreateListenKey #2 failure");
+            };
+
+            restClient.OnSessionKeepAlive = () =>
+            {
+                if (Interlocked.CompareExchange(ref firstKeepAliveElapsedMs, stopwatch.ElapsedMilliseconds, -1) == -1)
+                {
+                    keepAliveRan.Set();
+                }
+                return true;
+            };
+
+            var wsBaseUrl = $"ws://127.0.0.1:{port}/ws";
+            using var fillReceived = new ManualResetEventSlim(false);
+            var fills = new ConcurrentQueue<OrderEvent>();
+            var messages = new ConcurrentQueue<BrokerageMessageEvent>();
+
+            try
+            {
+                // 1 s keep-alive interval models a 2 s scaled listen-key lifetime (30 min ping / 60 min expiry)
+                using var brokerage = new TestBinanceBrokerage(
+                    wsBaseUrl,
+                    wsBaseUrl,
+                    algorithm,
+                    Market.BinanceUS,
+                    new WebSocketClientWrapper(),
+                    restClient)
+                {
+                    ReconnectInterval = TimeSpan.FromHours(23.5),
+                    StandardKeepAliveInterval = TimeSpan.FromMilliseconds(1000)
+                };
+
+                brokerage.Message += (_, e) => messages.Enqueue(e);
+                brokerage.OrdersStatusChanged += (_, events) =>
+                {
+                    foreach (var orderEvent in events)
+                    {
+                        fills.Enqueue(orderEvent);
+                    }
+                    fillReceived.Set();
+                };
+
+                brokerage.GetCashBalance();
+                stopwatch.Start();
+                Assert.IsTrue(brokerage.IsConnected);
+
+                // Peer drops the socket and the wrapper starts an automatic reconnect for key-1
+                releaseFirstClose.TrySetResult(true);
+                Assert.IsTrue(secondUpgradeArrived.Wait(WaitTimeout), "Wrapper did not start automatic reconnect upgrade for key-1.");
+                WaitUntil(() => !brokerage.IsConnected, "Brokerage remained connected after peer close.");
+
+                // Start explicit Connect() before the 1 s deadline and hold CreateListenKey #2
+                var connectStartDelayMs = reopenAfterDeadline ? 700 : 250;
+                var remainingToConnect = connectStartDelayMs - (int)stopwatch.ElapsedMilliseconds;
+                if (remainingToConnect > 0)
+                {
+                    Thread.Sleep(remainingToConnect);
+                }
+
+                Exception connectException = null;
+                var connectTask = Task.Run(() =>
+                {
+                    try
+                    {
+                        brokerage.Connect();
+                    }
+                    catch (Exception ex)
+                    {
+                        connectException = ex;
+                    }
+                });
+                Assert.IsTrue(createKey2Entered.Wait(WaitTimeout), "Explicit Connect() did not enter CreateListenKey #2.");
+
+                // Reopen key-1's automatic upgrade BEFORE CreateListenKey #2 fails
+                var reopenTargetMs = reopenAfterDeadline ? 1200 : 550;
+                var remainingToReopen = reopenTargetMs - (int)stopwatch.ElapsedMilliseconds;
+                if (remainingToReopen > 0)
+                {
+                    Thread.Sleep(remainingToReopen);
+                }
+
+                releaseSecondUpgrade.TrySetResult(true);
+                WaitUntil(() => brokerage.IsConnected, "Automatic reconnect for key-1 did not reopen before CreateListenKey #2 failed.");
+
+                // Now fail CreateListenKey #2
+                var failElapsedMs = stopwatch.ElapsedMilliseconds;
+                releaseCreateKey2.Set();
+                Assert.IsTrue(connectTask.Wait(WaitTimeout), "Explicit Connect() did not finish after CreateListenKey #2 failed.");
+                Assert.IsInstanceOf<InvalidOperationException>(connectException);
+
+                // Keep-alive must preserve key-1's original 1 s deadline rather than pushing out a full 1 s from WebSocket.Open
+                Assert.IsTrue(keepAliveRan.Wait(WaitTimeout), "Keep-alive did not run after failed explicit Connect().");
+                var keepAliveAtMs = Volatile.Read(ref firstKeepAliveElapsedMs);
+                if (reopenAfterDeadline)
+                {
+                    Assert.Less(keepAliveAtMs - failElapsedMs, 400,
+                        $"Overdue keep-alive should run promptly after CreateListenKey #2 failed (fail at {failElapsedMs} ms, keep-alive at {keepAliveAtMs} ms).");
+                    Assert.Less(keepAliveAtMs, 1800,
+                        $"Keep-alive slipped past scaled key expiry (ran at {keepAliveAtMs} ms).");
+                }
+                else
+                {
+                    Assert.Less(keepAliveAtMs, 1350,
+                        $"Keep-alive slipped past original ~1000 ms deadline after early reopen at ~550 ms (ran at {keepAliveAtMs} ms).");
+                }
+
+                Assert.IsTrue(fillReceived.Wait(WaitTimeout), "Fill was not delivered on reopened key-1 socket.");
+                Assert.AreEqual(0, restClient.StopSessionCalls);
+                Assert.AreEqual(0, messages.Count(m => m.Type == BrokerageMessageType.Disconnect));
+                Assert.AreEqual(1, fills.Count);
+                Assert.AreEqual(OrderStatus.Filled, fills.First().Status);
+            }
+            finally
+            {
+                serverCts.Cancel();
+                releaseFirstClose.TrySetResult(true);
+                releaseSecondUpgrade.TrySetResult(true);
+                releaseCreateKey2.Set();
+                server.Abort();
+                serverTask.Wait(TimeSpan.FromSeconds(2));
+            }
+        }
+
         private static IAlgorithm CreateAlgorithm(
             AccountType accountType,
             string market,
