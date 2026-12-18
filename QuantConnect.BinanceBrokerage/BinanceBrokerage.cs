@@ -261,7 +261,8 @@ namespace QuantConnect.Brokerages.Binance
             // as a result we don't need to connect user data stream if BinanceBrokerage is used as DQH only
             // or until Algorithm is actually initialized
             long generation;
-            bool wasRecovering;
+            bool wasActiveOutage;
+            int previousRestartRetryCount;
             bool workerRunning;
             lock (_userStreamStateLock)
             {
@@ -271,11 +272,10 @@ namespace QuantConnect.Brokerages.Binance
                 }
 
                 generation = ++_userStreamGeneration;
+                wasActiveOutage = _userStreamActive && _isRecovering;
+                previousRestartRetryCount = _restartRetryCount;
                 _userStreamActive = true;
-                wasRecovering = _isRecovering;
-                _isRecovering = false;
                 _keepAliveRetryCount = 0;
-                _restartRetryCount = 0;
                 _pendingKeepAlive = false;
                 _pendingRestart = false;
                 workerRunning = _workerRunning;
@@ -302,34 +302,49 @@ namespace QuantConnect.Brokerages.Binance
                     if (_connectionMode != BinanceConnectionMode.WsApiSignature)
                     {
                         sessionId = ApiClient.CreateListenKey();
-                        ListenKey = sessionId;
-                    }
+                        if (IsSessionInvalidated(generation))
+                        {
+                            return;
+                        }
 
-                    if (IsSessionInvalidated(generation))
-                    {
-                        return;
+                        ListenKey = sessionId;
                     }
 
                     ConnectUserDataWebSocket(sessionId);
                 }
                 catch
                 {
+                    TryCloseWebSocketSafely();
+
                     lock (_userStreamStateLock)
                     {
-                        if (_userStreamGeneration == generation)
+                        if (!_disposed && _userStreamGeneration == generation)
                         {
-                            _userStreamActive = false;
-                            _isRecovering = wasRecovering;
                             DisarmKeepAliveTimerLocked();
-                            DisarmReconnectTimerLocked();
+                            if (wasActiveOutage)
+                            {
+                                _userStreamActive = true;
+                                _isRecovering = true;
+                                _restartRetryCount = previousRestartRetryCount + 1;
+                                var retryDelay = GetReconnectBackoffDelay(
+                                    _restartRetryCount,
+                                    ReconnectRetryInitialDelay,
+                                    ReconnectRetryMaxDelay);
+                                ArmReconnectTimerLocked(retryDelay, Environment.TickCount64);
+                            }
+                            else
+                            {
+                                _userStreamActive = false;
+                                _restartRetryCount = 0;
+                                DisarmReconnectTimerLocked();
+                            }
                         }
                     }
 
-                    TryCloseWebSocketSafely();
                     throw;
                 }
 
-                CompleteUserStreamConnect(generation, explicitWasRecovering: wasRecovering);
+                CompleteUserStreamConnect(generation);
             }
         }
 
@@ -827,22 +842,6 @@ namespace QuantConnect.Brokerages.Binance
                 // and user brokerage choise is actually applied
                 _apiClientLazy = new Lazy<BinanceBaseRestApiClient>(() =>
                 {
-                    // Determine the connection mode in lazy mode because the algorithm has been initialized, and use the correct account type from the brokerage model.
-                    _connectionMode = DetermineConnectionMode(dataWsUrl, orderWsUrl, _algorithm?.BrokerageModel.AccountType);
-                    var apiClient = GetApiClient(_symbolMapper, _algorithm?.Portfolio, restApiUrl, apiKey, apiSecret, _webApiRateLimiter);
-
-                    apiClient.OrderSubmit += (s, e) => OnOrderSubmit(e);
-                    apiClient.OrderStatusChanged += (s, e) => OnOrderEvent(e);
-                    apiClient.Message += (s, e) => OnMessage(e);
-
-                    // once we know the api endpoint we can subscribe to user data stream
-                    string sessionId = null;
-                    if (_connectionMode != BinanceConnectionMode.WsApiSignature)
-                    {
-                        sessionId = apiClient.CreateListenKey();
-                        ListenKey = sessionId;
-                    }
-
                     long generation;
                     lock (_userStreamStateLock)
                     {
@@ -855,20 +854,83 @@ namespace QuantConnect.Brokerages.Binance
                         _userStreamActive = true;
                     }
 
+                    var connectAttempted = false;
                     try
                     {
+                        // Determine the connection mode in lazy mode because the algorithm has been initialized, and use the correct account type from the brokerage model.
+                        _connectionMode = DetermineConnectionMode(dataWsUrl, orderWsUrl, _algorithm?.BrokerageModel.AccountType);
+                        var apiClient = GetApiClient(_symbolMapper, _algorithm?.Portfolio, restApiUrl, apiKey, apiSecret, _webApiRateLimiter);
+
+                        apiClient.OrderSubmit += (s, e) => OnOrderSubmit(e);
+                        apiClient.OrderStatusChanged += (s, e) => OnOrderEvent(e);
+                        apiClient.Message += (s, e) => OnMessage(e);
+
                         lock (_userStreamExecutionLock)
                         {
+                            // once we know the api endpoint we can subscribe to user data stream
+                            string sessionId = null;
+                            if (!IsSessionInvalidated(generation) && _connectionMode != BinanceConnectionMode.WsApiSignature)
+                            {
+                                sessionId = apiClient.CreateListenKey();
+                            }
+
+                            if (IsSessionInvalidated(generation))
+                            {
+                                bool disposed;
+                                lock (_userStreamStateLock)
+                                {
+                                    disposed = _disposed;
+                                    if (!disposed)
+                                    {
+                                        _initializedApiClient = apiClient;
+                                    }
+                                }
+
+                                if (disposed)
+                                {
+                                    apiClient.DisposeSafely();
+                                    throw new ObjectDisposedException(nameof(BinanceBrokerage));
+                                }
+
+                                return apiClient;
+                            }
+
+                            if (sessionId != null)
+                            {
+                                ListenKey = sessionId;
+                            }
+
+                            connectAttempted = true;
                             ConnectUserDataWebSocket(sessionId);
+
+                            bool disposedAfterConnect;
                             lock (_userStreamStateLock)
                             {
-                                _initializedApiClient = apiClient;
+                                disposedAfterConnect = _disposed;
+                                if (!disposedAfterConnect)
+                                {
+                                    _initializedApiClient = apiClient;
+                                }
                             }
-                            CompleteUserStreamConnect(generation, explicitWasRecovering: false);
+
+                            CompleteUserStreamConnect(generation);
+
+                            if (disposedAfterConnect)
+                            {
+                                apiClient.DisposeSafely();
+                                throw new ObjectDisposedException(nameof(BinanceBrokerage));
+                            }
                         }
+
+                        return apiClient;
                     }
                     catch
                     {
+                        if (connectAttempted)
+                        {
+                            TryCloseWebSocketSafely();
+                        }
+
                         lock (_userStreamStateLock)
                         {
                             if (_userStreamGeneration == generation)
@@ -880,11 +942,8 @@ namespace QuantConnect.Brokerages.Binance
                             }
                         }
 
-                        TryCloseWebSocketSafely();
                         throw;
                     }
-
-                    return apiClient;
                 });
             }
 
@@ -1145,9 +1204,8 @@ namespace QuantConnect.Brokerages.Binance
             }
         }
 
-        private void CompleteUserStreamConnect(long generation, bool? explicitWasRecovering = null)
+        private void CompleteUserStreamConnect(long generation)
         {
-            var closeSocket = false;
             var emitReconnected = false;
             var invalidated = false;
             lock (_userStreamStateLock)
@@ -1155,11 +1213,10 @@ namespace QuantConnect.Brokerages.Binance
                 if (IsSessionInvalidatedLocked(generation))
                 {
                     invalidated = true;
-                    closeSocket = !_userStreamActive || _disposed;
                 }
                 else
                 {
-                    emitReconnected = explicitWasRecovering ?? _isRecovering;
+                    emitReconnected = _isRecovering;
                     _isRecovering = false;
                     _restartRetryCount = 0;
                     _keepAliveRetryCount = 0;
@@ -1169,10 +1226,7 @@ namespace QuantConnect.Brokerages.Binance
 
             if (invalidated)
             {
-                if (closeSocket)
-                {
-                    TryCloseWebSocketSafely();
-                }
+                TryCloseWebSocketSafely();
                 return;
             }
 
@@ -1181,6 +1235,7 @@ namespace QuantConnect.Brokerages.Binance
                 OnMessage(BrokerageMessageEvent.Reconnected("Binance user data stream reconnected."));
             }
 
+            var closeSocket = false;
             lock (_userStreamStateLock)
             {
                 if (IsSessionInvalidatedLocked(generation))
@@ -1299,6 +1354,11 @@ namespace QuantConnect.Brokerages.Binance
 
                     lock (_userStreamExecutionLock)
                     {
+                        if (IsSessionInvalidated(generation))
+                        {
+                            continue;
+                        }
+
                         if (runRestart)
                         {
                             RunUserStreamRestart(generation, apiClient);
@@ -1339,6 +1399,11 @@ namespace QuantConnect.Brokerages.Binance
                 }
                 else if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
                 {
+                    if (IsSessionInvalidated(generation))
+                    {
+                        return;
+                    }
+
                     phase = "keep-alive subscribe";
                     var sessionId = apiClient.SessionId;
                     if (!string.IsNullOrEmpty(sessionId))
