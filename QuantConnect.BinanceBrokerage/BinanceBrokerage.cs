@@ -35,7 +35,6 @@ using System.Text;
 using System.Threading;
 using QuantConnect.Api;
 using RestSharp;
-using Timer = System.Timers.Timer;
 using QuantConnect.Brokerages.Binance.Constants;
 using QuantConnect.Brokerages.Binance.Enums;
 using System.Runtime.CompilerServices;
@@ -59,11 +58,54 @@ namespace QuantConnect.Brokerages.Binance
         private RateGate _webApiRateLimiter;
         private long _lastRequestId;
 
+        // User data streams expire after 60 minutes; Binance recommends a keep-alive ping every 30 minutes.
+        // Source: https://github.com/binance-exchange/binance-official-api-docs/blob/master/user-data-stream.md#pingkeep-alive-a-listenkey
+        private static readonly TimeSpan DefaultStandardKeepAliveInterval = TimeSpan.FromMinutes(30);
+        // Escalate failed keep-alive refreshes to a full stream restart 5 minutes before the 60-minute listen key expires.
+        private static readonly TimeSpan DefaultStandardKeepAliveExpirationWindow = TimeSpan.FromMinutes(55);
+        // Margin account listen tokens are valid for 24 hours.
+        // Source: https://developers.binance.com/docs/margin_trading/trade-data-stream#description
+        private static readonly TimeSpan DefaultCrossMarginKeepAliveInterval = TimeSpan.FromHours(23.5);
+        // Escalate failed Cross Margin token refreshes 5 minutes before the 24-hour listen token expires.
+        private static readonly TimeSpan DefaultCrossMarginKeepAliveExpirationWindow = TimeSpan.FromHours(24) - TimeSpan.FromMinutes(5);
+        // A single connection to stream.binance.com is only valid for 24 hours; restart at 23.5 hours.
+        // Source: https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#general-wss-information
+        private static readonly TimeSpan DefaultReconnectInterval = TimeSpan.FromHours(23.5);
+        private static readonly TimeSpan DefaultKeepAliveRetryInitialDelay = TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan DefaultKeepAliveRetryMaxDelay = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan DefaultReconnectRetryInitialDelay = TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan DefaultReconnectRetryMaxDelay = TimeSpan.FromSeconds(60);
+
         private LiveNodePacket _job;
         private string _webSocketBaseUrl;
+        private readonly object _userStreamStateLock = new();
+        private readonly object _userStreamExecutionLock = new();
         private Timer _keepAliveTimer;
         private Timer _reconnectTimer;
+        private long _userStreamGeneration;
+        private long _keepAliveTimerArmId;
+        private long _reconnectTimerArmId;
+        private long? _keepAliveDueAtMs;
+        private long? _reconnectDueAtMs;
+        private long? _activeKeepAliveDeadlineMs;
+        private long? _activeKeepAliveExpirationDeadlineMs;
+        private long? _activeReconnectDeadlineMs;
+        private TimeSpan? _currentKeepAliveInterval;
+        private TimeSpan? _currentReconnectInterval;
+        private bool _userStreamActive;
+        private bool _workerRunning;
+        private bool _restartInProgress;
+        private bool _pendingKeepAlive;
+        private bool _pendingRestart;
+        private bool _isRecovering;
+        private bool _disposed;
+        private int _connectInProgressCount;
+        private int _explicitConnectInProgressCount;
+        private int _suppressStopSessionOnCloseCount;
+        private int _keepAliveRetryCount;
+        private int _restartRetryCount;
         private Lazy<BinanceBaseRestApiClient> _apiClientLazy;
+        private BinanceBaseRestApiClient _initializedApiClient;
 
         private BrokerageConcurrentMessageHandler<WebSocketMessage> _messageHandler;
         private Dictionary<TickType, DataQueueHandlerSubscriptionManager> SubscriptionManagers { get; set; }
@@ -98,6 +140,38 @@ namespace QuantConnect.Brokerages.Binance
 
         protected BinanceBaseRestApiClient ApiClient => _apiClientLazy?.Value;
         protected string MarketName { get; set; }
+
+        internal TimeSpan ReconnectInterval { get; set; } = DefaultReconnectInterval;
+        internal TimeSpan StandardKeepAliveInterval { get; set; } = DefaultStandardKeepAliveInterval;
+        internal TimeSpan StandardKeepAliveExpirationWindow { get; set; } = DefaultStandardKeepAliveExpirationWindow;
+        internal TimeSpan CrossMarginKeepAliveInterval { get; set; } = DefaultCrossMarginKeepAliveInterval;
+        internal TimeSpan CrossMarginKeepAliveExpirationWindow { get; set; } = DefaultCrossMarginKeepAliveExpirationWindow;
+        internal TimeSpan KeepAliveRetryInitialDelay { get; set; } = DefaultKeepAliveRetryInitialDelay;
+        internal TimeSpan KeepAliveRetryMaxDelay { get; set; } = DefaultKeepAliveRetryMaxDelay;
+        internal TimeSpan ReconnectRetryInitialDelay { get; set; } = DefaultReconnectRetryInitialDelay;
+        internal TimeSpan ReconnectRetryMaxDelay { get; set; } = DefaultReconnectRetryMaxDelay;
+
+        internal TimeSpan? CurrentKeepAliveTimerInterval
+        {
+            get
+            {
+                lock (_userStreamStateLock)
+                {
+                    return _currentKeepAliveInterval;
+                }
+            }
+        }
+
+        internal TimeSpan? CurrentReconnectTimerInterval
+        {
+            get
+            {
+                lock (_userStreamStateLock)
+                {
+                    return _currentReconnectInterval;
+                }
+            }
+        }
 
         /// <summary>
         /// Gets or sets the trade channel used for streaming trade information.
@@ -196,8 +270,196 @@ namespace QuantConnect.Brokerages.Binance
             // WebSocket is  responsible for Binance UserData stream only
             // as a result we don't need to connect user data stream if BinanceBrokerage is used as DQH only
             // or until Algorithm is actually initialized
-            ListenKey = ApiClient.CreateListenKey();
-            Connect(ApiClient.SessionId);
+            long generation;
+            bool wasActiveStream;
+            bool wasRecovering;
+            bool wasRestartInProgress;
+            int previousRestartRetryCount;
+            int previousKeepAliveRetryCount;
+            bool shouldUnblockWorker;
+            lock (_userStreamStateLock)
+            {
+                if (_disposed)
+                {
+                    throw new ObjectDisposedException(nameof(BinanceBrokerage));
+                }
+
+                generation = ++_userStreamGeneration;
+                wasActiveStream = _userStreamActive;
+                wasRecovering = _userStreamActive && _isRecovering;
+                wasRestartInProgress = _restartInProgress;
+                previousRestartRetryCount = _restartRetryCount;
+                previousKeepAliveRetryCount = _keepAliveRetryCount;
+                _explicitConnectInProgressCount++;
+                _userStreamActive = true;
+                _keepAliveRetryCount = 0;
+                _pendingKeepAlive = false;
+                _pendingRestart = false;
+                shouldUnblockWorker = _workerRunning && _connectInProgressCount > 0;
+                DisarmKeepAliveTimerLocked();
+                DisarmReconnectTimerLocked();
+            }
+
+            try
+            {
+                var socketDisrupted = wasRestartInProgress;
+                if (shouldUnblockWorker)
+                {
+                    // Unblock an invalidated maintenance worker waiting in ConnectSync
+                    socketDisrupted = true;
+                    TryCloseWebSocketSafely();
+                }
+
+                lock (_userStreamExecutionLock)
+                {
+                    if (IsSessionInvalidated(generation))
+                    {
+                        return;
+                    }
+
+                    var connectAttempted = false;
+                    try
+                    {
+                        string sessionId = null;
+                        if (_connectionMode != BinanceConnectionMode.WsApiSignature)
+                        {
+                            sessionId = ApiClient.CreateListenKey();
+                            if (IsSessionInvalidated(generation))
+                            {
+                                return;
+                            }
+
+                            ListenKey = sessionId;
+                        }
+
+                        if (wasActiveStream && !wasRecovering && !socketDisrupted)
+                        {
+                            // A peer-initiated drop may still have a wrapper reconnect in flight for the previous key;
+                            // close it without stopping the newly created SessionId before opening the replacement socket.
+                            socketDisrupted = true;
+                            TryCloseWebSocketSafely(suppressStopSession: sessionId != null);
+
+                            if (IsSessionInvalidated(generation))
+                            {
+                                return;
+                            }
+                        }
+
+                        connectAttempted = true;
+                        socketDisrupted = true;
+                        ConnectUserDataWebSocket(sessionId);
+                    }
+                    catch (Exception exception)
+                    {
+                        if (connectAttempted)
+                        {
+                            TryCloseWebSocketSafely();
+                        }
+
+                        var emitDisconnected = false;
+                        TimeSpan? backoffRetryDelay = null;
+                        lock (_userStreamStateLock)
+                        {
+                            if (!_disposed && _userStreamGeneration == generation)
+                            {
+                                if (wasRecovering)
+                                {
+                                    DisarmKeepAliveTimerLocked();
+                                    _activeKeepAliveDeadlineMs = null;
+                                    _activeKeepAliveExpirationDeadlineMs = null;
+                                    _activeReconnectDeadlineMs = null;
+                                    _userStreamActive = true;
+                                    _isRecovering = true;
+                                    _restartRetryCount = previousRestartRetryCount + 1;
+                                    backoffRetryDelay = GetReconnectBackoffDelay(
+                                        _restartRetryCount,
+                                        ReconnectRetryInitialDelay,
+                                        ReconnectRetryMaxDelay);
+                                    ArmReconnectTimerLocked(backoffRetryDelay.Value, Environment.TickCount64);
+                                }
+                                else if (wasActiveStream && !socketDisrupted)
+                                {
+                                    // Failed before touching the socket (e.g. CreateListenKey threw while the wrapper is
+                                    // still reopening a dropped socket): preserve the active stream and its earlier deadlines.
+                                    _userStreamActive = true;
+                                    _keepAliveRetryCount = previousKeepAliveRetryCount;
+                                    var nowMs = Environment.TickCount64;
+                                    var reconnectDelay = GetDelayUntilDeadline(
+                                        _activeReconnectDeadlineMs,
+                                        ReconnectInterval,
+                                        nowMs);
+                                    ArmReconnectTimerLocked(reconnectDelay, nowMs);
+
+                                    if (_connectionMode != BinanceConnectionMode.WsApiSignature)
+                                    {
+                                        var keepAliveDelay = GetDelayUntilDeadline(
+                                            _activeKeepAliveDeadlineMs,
+                                            GetNormalKeepAliveInterval(),
+                                            nowMs);
+                                        ArmKeepAliveTimerLocked(keepAliveDelay, nowMs);
+                                    }
+                                }
+                                else if (wasActiveStream)
+                                {
+                                    // The socket was closed/disrupted during an active stream and this connect failed;
+                                    // report the outage and start capped exponential backoff retries.
+                                    DisarmKeepAliveTimerLocked();
+                                    _activeKeepAliveDeadlineMs = null;
+                                    _activeKeepAliveExpirationDeadlineMs = null;
+                                    _activeReconnectDeadlineMs = null;
+                                    emitDisconnected = !_isRecovering;
+                                    _userStreamActive = true;
+                                    _isRecovering = true;
+                                    _restartRetryCount = previousRestartRetryCount + 1;
+                                    backoffRetryDelay = GetReconnectBackoffDelay(
+                                        _restartRetryCount,
+                                        ReconnectRetryInitialDelay,
+                                        ReconnectRetryMaxDelay);
+                                }
+                                else
+                                {
+                                    DisarmKeepAliveTimerLocked();
+                                    _activeKeepAliveDeadlineMs = null;
+                                    _activeKeepAliveExpirationDeadlineMs = null;
+                                    _activeReconnectDeadlineMs = null;
+                                    _userStreamActive = false;
+                                    _restartRetryCount = 0;
+                                    DisarmReconnectTimerLocked();
+                                }
+                            }
+                        }
+
+                        if (emitDisconnected)
+                        {
+                            var failureMessage = $"Binance user data stream connect failed: {exception.Message}";
+                            Log.Error(exception, $"BinanceBrokerage.Connect(): {failureMessage}");
+                            OnMessage(BrokerageMessageEvent.Disconnected($"{failureMessage}. Retrying..."));
+                        }
+
+                        if (wasActiveStream && !wasRecovering && socketDisrupted && backoffRetryDelay.HasValue)
+                        {
+                            lock (_userStreamStateLock)
+                            {
+                                if (!IsSessionInvalidatedLocked(generation) && !_pendingRestart)
+                                {
+                                    ArmReconnectTimerLocked(backoffRetryDelay.Value, Environment.TickCount64);
+                                }
+                            }
+                        }
+
+                        throw;
+                    }
+
+                    CompleteUserStreamConnect(generation);
+                }
+            }
+            finally
+            {
+                lock (_userStreamStateLock)
+                {
+                    _explicitConnectInProgressCount--;
+                }
+            }
         }
 
         /// <summary>
@@ -205,11 +467,8 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public override void Disconnect()
         {
-            if (WebSocket?.IsOpen != true)
-                return;
-
-            _reconnectTimer.Stop();
-            WebSocket.Close();
+            StopUserStreamMaintenance(disposing: false);
+            WebSocket?.Close();
         }
 
         /// <summary>
@@ -607,9 +866,19 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public override void Dispose()
         {
-            _keepAliveTimer.DisposeSafely();
-            _reconnectTimer.DisposeSafely();
-            if (_apiClientLazy?.IsValueCreated == true)
+            StopUserStreamMaintenance(disposing: true);
+            TryCloseWebSocketSafely();
+            BinanceBaseRestApiClient apiClientToDispose;
+            lock (_userStreamStateLock)
+            {
+                apiClientToDispose = _initializedApiClient;
+                _initializedApiClient = null;
+            }
+            if (apiClientToDispose != null)
+            {
+                apiClientToDispose.DisposeSafely();
+            }
+            else if (_apiClientLazy?.IsValueCreated == true)
             {
                 ApiClient.DisposeSafely();
             }
@@ -660,7 +929,7 @@ namespace QuantConnect.Brokerages.Binance
             ValidateSubscription();
 
             _webApiRateLimiter = GetRateLimiter(job?.DeploymentTarget ?? DeploymentTarget.LocalPlatform);
-            base.Initialize(orderWsUrl, new WebSocketClientWrapper(), httpClient: null, apiKey, apiSecret);
+            base.Initialize(orderWsUrl, CreateUserDataWebSocket(), httpClient: null, apiKey, apiSecret);
             _job = job;
             _algorithm = algorithm;
             _aggregator = aggregator;
@@ -687,54 +956,124 @@ namespace QuantConnect.Brokerages.Binance
                 // and user brokerage choise is actually applied
                 _apiClientLazy = new Lazy<BinanceBaseRestApiClient>(() =>
                 {
-                    // Determine the connection mode in lazy mode because the algorithm has been initialized, and use the correct account type from the brokerage model.
-                    _connectionMode = DetermineConnectionMode(dataWsUrl, orderWsUrl, _algorithm?.BrokerageModel.AccountType);
-                    var apiClient = GetApiClient(_symbolMapper, _algorithm?.Portfolio, restApiUrl, apiKey, apiSecret, _webApiRateLimiter);
-
-                    apiClient.OrderSubmit += (s, e) => OnOrderSubmit(e);
-                    apiClient.OrderStatusChanged += (s, e) => OnOrderEvent(e);
-                    apiClient.Message += (s, e) => OnMessage(e);
-
-                    // once we know the api endpoint we can subscribe to user data stream
-                    if (_connectionMode != BinanceConnectionMode.WsApiSignature)
+                    long generation;
+                    lock (_userStreamStateLock)
                     {
-                        if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
+                        if (_disposed)
                         {
-                            // https://developers.binance.com/docs/margin_trading/trade-data-stream#description
-                            _keepAliveTimer.Interval = 23.5 * 60 * 60 * 1000; // Margin account listen keys are valid for 24 hours, same as spot trading
+                            throw new ObjectDisposedException(nameof(BinanceBrokerage));
                         }
-                        ListenKey = apiClient.CreateListenKey();
-                        _keepAliveTimer.Elapsed += (s, e) =>
-                        {
-                            apiClient.SessionKeepAlive();
-                            // Use for BinanceCrossMargin because it uses the same endpoint as spot trading but still requires a listen key for user data stream
-                            if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
-                            {
-                                // SessionKeepAlive() calls CreateListenKey() which produces a fresh token stored in apiClient.SessionId.
-                                // Sync ListenKey so that any subsequent WebSocket.Open sends the current valid token.
-                                ListenKey = apiClient.SessionId;
-                                WebSocket.Send(new Messages.SubscribeListenToken(apiClient.SessionId).ToJson());
-                            }
-                        };
+
+                        generation = ++_userStreamGeneration;
+                        _userStreamActive = true;
                     }
 
-                    Connect(apiClient.SessionId);
+                    var connectAttempted = false;
+                    try
+                    {
+                        // Determine the connection mode in lazy mode because the algorithm has been initialized, and use the correct account type from the brokerage model.
+                        _connectionMode = DetermineConnectionMode(dataWsUrl, orderWsUrl, _algorithm?.BrokerageModel.AccountType);
+                        var apiClient = GetApiClient(_symbolMapper, _algorithm?.Portfolio, restApiUrl, apiKey, apiSecret, _webApiRateLimiter);
 
-                    return apiClient;
+                        apiClient.OrderSubmit += (s, e) => OnOrderSubmit(e);
+                        apiClient.OrderStatusChanged += (s, e) => OnOrderEvent(e);
+                        apiClient.Message += (s, e) => OnMessage(e);
+
+                        lock (_userStreamExecutionLock)
+                        {
+                            // once we know the api endpoint we can subscribe to user data stream
+                            string sessionId = null;
+                            if (!IsSessionInvalidated(generation) && _connectionMode != BinanceConnectionMode.WsApiSignature)
+                            {
+                                sessionId = apiClient.CreateListenKey();
+                            }
+
+                            if (IsSessionInvalidated(generation))
+                            {
+                                bool disposed;
+                                lock (_userStreamStateLock)
+                                {
+                                    disposed = _disposed;
+                                    if (!disposed)
+                                    {
+                                        _initializedApiClient = apiClient;
+                                    }
+                                }
+
+                                if (disposed)
+                                {
+                                    apiClient.DisposeSafely();
+                                    throw new ObjectDisposedException(nameof(BinanceBrokerage));
+                                }
+
+                                return apiClient;
+                            }
+
+                            if (sessionId != null)
+                            {
+                                ListenKey = sessionId;
+                            }
+
+                            connectAttempted = true;
+                            ConnectUserDataWebSocket(sessionId);
+
+                            bool disposedAfterConnect;
+                            lock (_userStreamStateLock)
+                            {
+                                disposedAfterConnect = _disposed;
+                                if (!disposedAfterConnect)
+                                {
+                                    _initializedApiClient = apiClient;
+                                }
+                            }
+
+                            CompleteUserStreamConnect(generation);
+
+                            if (disposedAfterConnect)
+                            {
+                                apiClient.DisposeSafely();
+                                throw new ObjectDisposedException(nameof(BinanceBrokerage));
+                            }
+                        }
+
+                        return apiClient;
+                    }
+                    catch
+                    {
+                        if (connectAttempted)
+                        {
+                            TryCloseWebSocketSafely();
+                        }
+
+                        lock (_userStreamStateLock)
+                        {
+                            if (_userStreamGeneration == generation)
+                            {
+                                _initializedApiClient = null;
+                                _userStreamActive = false;
+                                _activeKeepAliveDeadlineMs = null;
+                                _activeKeepAliveExpirationDeadlineMs = null;
+                                _activeReconnectDeadlineMs = null;
+                                DisarmKeepAliveTimerLocked();
+                                DisarmReconnectTimerLocked();
+                            }
+                        }
+
+                        throw;
+                    }
                 });
             }
 
-            // User data streams will close after 60 minutes. It's recommended to send a ping about every 30 minutes.
-            // Source: https://github.com/binance-exchange/binance-official-api-docs/blob/master/user-data-stream.md#pingkeep-alive-a-listenkey
-            _keepAliveTimer = new Timer
-            {
-                // 30 minutes
-                Interval = 30 * 60 * 1000
-            };
-
             WebSocket.Open += (s, e) =>
             {
-                _keepAliveTimer.Start();
+                lock (_userStreamStateLock)
+                {
+                    if (!_userStreamActive || _disposed)
+                    {
+                        return;
+                    }
+                }
+
                 if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
                 {
                     WebSocket.Send(new Messages.SubscribeListenToken(ListenKey).ToJson());
@@ -743,27 +1082,36 @@ namespace QuantConnect.Brokerages.Binance
                 {
                     WebSocket.Send(new Messages.SubscribeSignature(ApiKey, ApiSecret).ToJson());
                 }
+
+                lock (_userStreamStateLock)
+                {
+                    if (_userStreamActive && !_disposed && !_isRecovering
+                        && _connectInProgressCount == 0
+                        && _explicitConnectInProgressCount == 0
+                        && !_workerRunning
+                        && !_pendingKeepAlive
+                        && _connectionMode != BinanceConnectionMode.WsApiSignature
+                        && _keepAliveTimer == null)
+                    {
+                        var nowMs = Environment.TickCount64;
+                        var keepAliveDelay = GetDelayUntilDeadline(
+                            _activeKeepAliveDeadlineMs,
+                            GetNormalKeepAliveInterval(),
+                            nowMs);
+                        ArmKeepAliveTimerLocked(keepAliveDelay, nowMs);
+                    }
+                }
             };
             WebSocket.Closed += (s, e) =>
             {
-                ApiClient.StopSession();
-                _keepAliveTimer.Stop();
-            };
+                BinanceBaseRestApiClient apiClient;
+                lock (_userStreamStateLock)
+                {
+                    DisarmKeepAliveTimerLocked();
+                    apiClient = _suppressStopSessionOnCloseCount > 0 ? null : _initializedApiClient;
+                }
 
-            // A single connection to stream.binance.com is only valid for 24 hours; expect to be disconnected at the 24 hour mark
-            // Source: https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#general-wss-information
-            _reconnectTimer = new Timer
-            {
-                // 23.5 hours
-                Interval = 23.5 * 60 * 60 * 1000
-            };
-            _reconnectTimer.Elapsed += (s, e) =>
-            {
-                Log.Trace("Daily websocket restart: disconnect");
-                Disconnect();
-
-                Log.Trace("Daily websocket restart: connect");
-                Connect();
+                apiClient?.StopSession();
             };
         }
 
@@ -931,20 +1279,703 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
-        /// Force reconnect websocket
+        /// Creates the WebSocket client used for the user-data stream.
         /// </summary>
-        private void Connect(string sessionId)
+        internal virtual IWebSocket CreateUserDataWebSocket() => new WebSocketClientWrapper();
+
+        /// <summary>
+        /// Computes capped exponential backoff delay for failed user-stream restart attempts.
+        /// </summary>
+        internal static TimeSpan GetReconnectBackoffDelay(int failureCount, TimeSpan initialDelay, TimeSpan maxDelay)
+        {
+            if (failureCount <= 1 || initialDelay <= TimeSpan.Zero)
+            {
+                return initialDelay <= maxDelay ? initialDelay : maxDelay;
+            }
+
+            var exponent = Math.Min(failureCount - 1, 30);
+            var multiplier = 1L << exponent;
+            if (initialDelay.Ticks >= maxDelay.Ticks / multiplier)
+            {
+                return maxDelay;
+            }
+
+            return TimeSpan.FromTicks(initialDelay.Ticks * multiplier);
+        }
+
+        private void ConnectUserDataWebSocket(string sessionId)
         {
             Log.Trace("BinanceBrokerage.Connect(): Connecting...");
-
-            _reconnectTimer.Start();
 
             var url = _connectionMode == BinanceConnectionMode.StandardListenKey
                 ? $"{_webSocketBaseUrl}/{sessionId}"
                 : _webSocketBaseUrl;
             WebSocket.Initialize(url);
 
-            ConnectSync();
+            lock (_userStreamStateLock)
+            {
+                _connectInProgressCount++;
+            }
+
+            try
+            {
+                ConnectSync();
+            }
+            finally
+            {
+                lock (_userStreamStateLock)
+                {
+                    _connectInProgressCount--;
+                }
+            }
+        }
+
+        private void CompleteUserStreamConnect(long generation)
+        {
+            var emitReconnected = false;
+            var invalidated = false;
+            lock (_userStreamStateLock)
+            {
+                if (IsSessionInvalidatedLocked(generation))
+                {
+                    invalidated = true;
+                }
+                else
+                {
+                    emitReconnected = _isRecovering;
+                    _isRecovering = false;
+                    _restartRetryCount = 0;
+                    _keepAliveRetryCount = 0;
+                    _pendingKeepAlive = false;
+                }
+            }
+
+            if (invalidated)
+            {
+                TryCloseWebSocketSafely();
+                return;
+            }
+
+            if (emitReconnected)
+            {
+                OnMessage(BrokerageMessageEvent.Reconnected("Binance user data stream reconnected."));
+            }
+
+            var closeSocket = false;
+            lock (_userStreamStateLock)
+            {
+                if (IsSessionInvalidatedLocked(generation))
+                {
+                    closeSocket = !_userStreamActive || _disposed;
+                }
+                else if (!_pendingRestart)
+                {
+                    ArmNormalUserStreamTimersLocked();
+                }
+            }
+
+            if (closeSocket)
+            {
+                TryCloseWebSocketSafely();
+            }
+        }
+
+        private void OnUserStreamTimerFired(long generation, long armId, bool isRestart)
+        {
+            lock (_userStreamStateLock)
+            {
+                if (IsSessionInvalidatedLocked(generation))
+                {
+                    return;
+                }
+
+                if (isRestart)
+                {
+                    if (armId != _reconnectTimerArmId)
+                    {
+                        return;
+                    }
+
+                    DisarmReconnectTimerLocked();
+                    _pendingRestart = true;
+                    _pendingKeepAlive = false;
+                }
+                else
+                {
+                    if (armId != _keepAliveTimerArmId)
+                    {
+                        return;
+                    }
+
+                    var keepAliveDueAtMs = _keepAliveDueAtMs;
+                    DisarmKeepAliveTimerLocked();
+
+                    // Prioritize daily restart when both timers are due
+                    if (_pendingRestart || IsReconnectDueLocked(keepAliveDueAtMs))
+                    {
+                        DisarmReconnectTimerLocked();
+                        _pendingRestart = true;
+                        _pendingKeepAlive = false;
+                    }
+                    else
+                    {
+                        _pendingKeepAlive = true;
+                    }
+                }
+
+                if (_workerRunning)
+                {
+                    return;
+                }
+
+                _workerRunning = true;
+            }
+
+            ProcessPendingUserStreamMaintenance();
+        }
+
+        private void ProcessPendingUserStreamMaintenance()
+        {
+            try
+            {
+                while (true)
+                {
+                    bool runRestart;
+                    long generation;
+                    BinanceBaseRestApiClient apiClient;
+
+                    lock (_userStreamStateLock)
+                    {
+                        if (!_userStreamActive || _disposed || _initializedApiClient == null)
+                        {
+                            _pendingRestart = false;
+                            _pendingKeepAlive = false;
+                            _workerRunning = false;
+                            return;
+                        }
+
+                        if (_pendingRestart)
+                        {
+                            _pendingRestart = false;
+                            _pendingKeepAlive = false;
+                            _keepAliveRetryCount = 0;
+                            _restartInProgress = true;
+                            DisarmKeepAliveTimerLocked();
+                            DisarmReconnectTimerLocked();
+                            runRestart = true;
+                        }
+                        else if (_pendingKeepAlive)
+                        {
+                            _pendingKeepAlive = false;
+                            runRestart = false;
+                        }
+                        else
+                        {
+                            _workerRunning = false;
+                            return;
+                        }
+
+                        generation = _userStreamGeneration;
+                        apiClient = _initializedApiClient;
+                    }
+
+                    try
+                    {
+                        lock (_userStreamExecutionLock)
+                        {
+                            if (IsSessionInvalidated(generation))
+                            {
+                                continue;
+                            }
+
+                            if (runRestart)
+                            {
+                                RunUserStreamRestart(generation, apiClient);
+                            }
+                            else
+                            {
+                                RunUserStreamKeepAlive(generation, apiClient);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (runRestart)
+                        {
+                            lock (_userStreamStateLock)
+                            {
+                                _restartInProgress = false;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception exception)
+            {
+                Log.Error(exception, "BinanceBrokerage.ProcessPendingUserStreamMaintenance(): Unexpected error");
+                lock (_userStreamStateLock)
+                {
+                    _workerRunning = false;
+                }
+            }
+        }
+
+        private void RunUserStreamKeepAlive(long generation, BinanceBaseRestApiClient apiClient)
+        {
+            if (_connectionMode == BinanceConnectionMode.WsApiSignature)
+            {
+                return;
+            }
+
+            var phase = "keep-alive";
+            string failureCause = null;
+            Exception failureException = null;
+
+            try
+            {
+                if (!apiClient.SessionKeepAlive())
+                {
+                    failureCause = "SessionKeepAlive returned false";
+                }
+                else if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
+                {
+                    if (IsSessionInvalidated(generation))
+                    {
+                        return;
+                    }
+
+                    phase = "keep-alive subscribe";
+                    var sessionId = apiClient.SessionId;
+                    if (!string.IsNullOrEmpty(sessionId))
+                    {
+                        // SessionKeepAlive() calls CreateListenKey() which produces a fresh token stored in apiClient.SessionId.
+                        // Sync ListenKey so that any subsequent WebSocket.Open sends the current valid token.
+                        ListenKey = sessionId;
+                    }
+
+                    WebSocket.Send(new Messages.SubscribeListenToken(ListenKey).ToJson());
+                }
+            }
+            catch (Exception exception)
+            {
+                failureException = exception;
+                failureCause = exception.Message;
+            }
+
+            if (failureCause == null)
+            {
+                lock (_userStreamStateLock)
+                {
+                    if (IsSessionInvalidatedLocked(generation))
+                    {
+                        return;
+                    }
+
+                    _keepAliveRetryCount = 0;
+                    if (!_pendingRestart)
+                    {
+                        var nowMs = Environment.TickCount64;
+                        ArmKeepAliveTimerLocked(GetNormalKeepAliveInterval(), nowMs);
+                        _activeKeepAliveDeadlineMs = _keepAliveDueAtMs;
+                        _activeKeepAliveExpirationDeadlineMs = GetDeadlineMs(nowMs, GetKeepAliveExpirationWindow());
+                    }
+                }
+
+                return;
+            }
+
+            var socketOpen = WebSocket?.IsOpen == true;
+            var failureNowMs = Environment.TickCount64;
+            int attemptNumber;
+            TimeSpan? retryDelay = null;
+            var escalateToRestart = false;
+            string escalationReason = null;
+            lock (_userStreamStateLock)
+            {
+                if (IsSessionInvalidatedLocked(generation))
+                {
+                    return;
+                }
+
+                if (_pendingRestart)
+                {
+                    _keepAliveRetryCount = 0;
+                    return;
+                }
+
+                attemptNumber = _keepAliveRetryCount + 1;
+                var remainingUntilEscalationMs = _activeKeepAliveExpirationDeadlineMs.HasValue
+                    ? _activeKeepAliveExpirationDeadlineMs.Value - failureNowMs
+                    : (long?)null;
+
+                if (!socketOpen)
+                {
+                    _keepAliveRetryCount = 0;
+                    escalateToRestart = true;
+                    escalationReason = "WebSocket is not open";
+                }
+                else if (remainingUntilEscalationMs.HasValue && remainingUntilEscalationMs.Value <= 0)
+                {
+                    _keepAliveRetryCount = 0;
+                    escalateToRestart = true;
+                    escalationReason = "Listen key is nearing expiration";
+                }
+                else
+                {
+                    // Keep the working socket open while the listen key remains valid and retry with capped backoff
+                    _keepAliveRetryCount++;
+                    var backoffDelay = GetReconnectBackoffDelay(
+                        _keepAliveRetryCount,
+                        KeepAliveRetryInitialDelay,
+                        KeepAliveRetryMaxDelay);
+                    if (remainingUntilEscalationMs.HasValue)
+                    {
+                        var remainingDelay = TimeSpan.FromMilliseconds(remainingUntilEscalationMs.Value);
+                        retryDelay = backoffDelay < remainingDelay ? backoffDelay : remainingDelay;
+                    }
+                    else
+                    {
+                        retryDelay = backoffDelay;
+                    }
+                }
+            }
+
+            var message = retryDelay.HasValue
+                ? $"Binance user data stream refresh failed during {phase} (attempt {attemptNumber}): {failureCause}. Retrying in {retryDelay.Value.TotalSeconds.ToStringInvariant()}s."
+                : $"Binance user data stream refresh failed during {phase} (attempt {attemptNumber}): {failureCause}. {escalationReason}; restarting user data stream.";
+
+            if (failureException != null)
+            {
+                Log.Error(failureException, $"BinanceBrokerage.RunUserStreamKeepAlive(): {message}");
+            }
+            else
+            {
+                Log.Error($"BinanceBrokerage.RunUserStreamKeepAlive(): {message}");
+            }
+
+            OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "UserDataStreamKeepAlive", message));
+
+            lock (_userStreamStateLock)
+            {
+                if (IsSessionInvalidatedLocked(generation) || _pendingRestart)
+                {
+                    return;
+                }
+
+                if (escalateToRestart)
+                {
+                    _pendingRestart = true;
+                    return;
+                }
+
+                ArmKeepAliveTimerLocked(retryDelay.Value, Environment.TickCount64);
+            }
+        }
+
+        private void RunUserStreamRestart(long generation, BinanceBaseRestApiClient apiClient)
+        {
+            var phase = "close";
+            try
+            {
+                Log.Trace("Daily websocket restart: disconnect");
+                WebSocket.Close();
+
+                if (IsSessionInvalidated(generation))
+                {
+                    return;
+                }
+
+                string sessionId = null;
+                if (_connectionMode != BinanceConnectionMode.WsApiSignature)
+                {
+                    phase = "listen-key creation";
+                    sessionId = apiClient.CreateListenKey();
+                    ListenKey = sessionId;
+                }
+
+                if (IsSessionInvalidated(generation))
+                {
+                    return;
+                }
+
+                phase = "websocket connect";
+                Log.Trace("Daily websocket restart: connect");
+                ConnectUserDataWebSocket(sessionId);
+            }
+            catch (Exception exception)
+            {
+                HandleUserStreamRestartFailure(generation, phase, exception);
+                return;
+            }
+
+            CompleteUserStreamConnect(generation);
+        }
+
+        private void HandleUserStreamRestartFailure(long generation, string phase, Exception exception)
+        {
+            if (IsSessionInvalidated(generation))
+            {
+                if (phase == "websocket connect")
+                {
+                    TryCloseWebSocketSafely();
+                }
+                return;
+            }
+
+            var failureMessage = $"Binance user data stream restart failed during {phase}: {exception.Message}";
+            Log.Error(exception, $"BinanceBrokerage.RunUserStreamRestart(): {failureMessage}");
+
+            if (phase == "websocket connect")
+            {
+                // Close any pending wrapper connection attempts even if WebSocket.IsOpen is false
+                TryCloseWebSocketSafely();
+            }
+
+            bool emitDisconnected;
+            TimeSpan retryDelay;
+            lock (_userStreamStateLock)
+            {
+                if (IsSessionInvalidatedLocked(generation))
+                {
+                    return;
+                }
+
+                emitDisconnected = !_isRecovering;
+                _isRecovering = true;
+                _restartRetryCount++;
+                retryDelay = GetReconnectBackoffDelay(_restartRetryCount, ReconnectRetryInitialDelay, ReconnectRetryMaxDelay);
+                _activeKeepAliveDeadlineMs = null;
+                _activeKeepAliveExpirationDeadlineMs = null;
+                _activeReconnectDeadlineMs = null;
+                DisarmKeepAliveTimerLocked();
+            }
+
+            if (emitDisconnected)
+            {
+                OnMessage(BrokerageMessageEvent.Disconnected($"{failureMessage}. Retrying..."));
+            }
+
+            lock (_userStreamStateLock)
+            {
+                if (IsSessionInvalidatedLocked(generation) || _pendingRestart)
+                {
+                    return;
+                }
+
+                ArmReconnectTimerLocked(retryDelay, Environment.TickCount64);
+            }
+        }
+
+        private void StopUserStreamMaintenance(bool disposing)
+        {
+            lock (_userStreamStateLock)
+            {
+                if (disposing)
+                {
+                    _disposed = true;
+                    _isRecovering = false;
+                }
+
+                _userStreamActive = false;
+                _userStreamGeneration++;
+                _pendingKeepAlive = false;
+                _pendingRestart = false;
+                _keepAliveRetryCount = 0;
+                _restartRetryCount = 0;
+                _activeKeepAliveDeadlineMs = null;
+                _activeKeepAliveExpirationDeadlineMs = null;
+                _activeReconnectDeadlineMs = null;
+                DisarmKeepAliveTimerLocked();
+                DisarmReconnectTimerLocked();
+            }
+        }
+
+        private void TryCloseWebSocketSafely(bool suppressStopSession = false)
+        {
+            if (suppressStopSession)
+            {
+                lock (_userStreamStateLock)
+                {
+                    _suppressStopSessionOnCloseCount++;
+                }
+            }
+
+            try
+            {
+                WebSocket?.Close();
+            }
+            catch (Exception exception)
+            {
+                Log.Error(exception, "BinanceBrokerage.TryCloseWebSocketSafely(): Error closing user data websocket");
+            }
+            finally
+            {
+                if (suppressStopSession)
+                {
+                    lock (_userStreamStateLock)
+                    {
+                        _suppressStopSessionOnCloseCount--;
+                    }
+                }
+            }
+        }
+
+        private bool IsSessionInvalidated(long generation)
+        {
+            lock (_userStreamStateLock)
+            {
+                return IsSessionInvalidatedLocked(generation);
+            }
+        }
+
+        private bool IsSessionInvalidatedLocked(long generation)
+        {
+            return _disposed || !_userStreamActive || generation != _userStreamGeneration;
+        }
+
+        private bool IsReconnectDueLocked(long? keepAliveDueAtMs)
+        {
+            if (!_reconnectDueAtMs.HasValue)
+            {
+                return false;
+            }
+
+            if (Environment.TickCount64 >= _reconnectDueAtMs.Value)
+            {
+                return true;
+            }
+
+            return keepAliveDueAtMs.HasValue && keepAliveDueAtMs.Value >= _reconnectDueAtMs.Value;
+        }
+
+        private static TimeSpan GetDelayUntilDeadline(long? deadlineMs, TimeSpan fallbackInterval, long nowMs)
+        {
+            if (fallbackInterval == Timeout.InfiniteTimeSpan)
+            {
+                return Timeout.InfiniteTimeSpan;
+            }
+
+            if (deadlineMs.HasValue)
+            {
+                var remainingMs = deadlineMs.Value - nowMs;
+                return remainingMs > 0
+                    ? TimeSpan.FromMilliseconds(remainingMs)
+                    : TimeSpan.Zero;
+            }
+
+            return fallbackInterval;
+        }
+
+        private TimeSpan GetNormalKeepAliveInterval()
+        {
+            return _connectionMode == BinanceConnectionMode.CrossMarginToken
+                ? CrossMarginKeepAliveInterval
+                : StandardKeepAliveInterval;
+        }
+
+        private TimeSpan GetKeepAliveExpirationWindow()
+        {
+            return _connectionMode == BinanceConnectionMode.CrossMarginToken
+                ? CrossMarginKeepAliveExpirationWindow
+                : StandardKeepAliveExpirationWindow;
+        }
+
+        private static long? GetDeadlineMs(long nowMs, TimeSpan window)
+        {
+            if (window == Timeout.InfiniteTimeSpan)
+            {
+                return null;
+            }
+
+            var windowMs = window > TimeSpan.Zero ? (long)Math.Ceiling(window.TotalMilliseconds) : 0L;
+            return nowMs + windowMs;
+        }
+
+        private void ArmNormalUserStreamTimersLocked()
+        {
+            var nowMs = Environment.TickCount64;
+            ArmReconnectTimerLocked(ReconnectInterval, nowMs);
+            _activeReconnectDeadlineMs = _reconnectDueAtMs;
+            if (_connectionMode != BinanceConnectionMode.WsApiSignature)
+            {
+                ArmKeepAliveTimerLocked(GetNormalKeepAliveInterval(), nowMs);
+                _activeKeepAliveDeadlineMs = _keepAliveDueAtMs;
+                _activeKeepAliveExpirationDeadlineMs = GetDeadlineMs(nowMs, GetKeepAliveExpirationWindow());
+            }
+            else
+            {
+                _activeKeepAliveDeadlineMs = null;
+                _activeKeepAliveExpirationDeadlineMs = null;
+                DisarmKeepAliveTimerLocked();
+            }
+        }
+
+        private void ArmKeepAliveTimerLocked(TimeSpan delay, long nowMs)
+        {
+            DisarmKeepAliveTimerLocked();
+            if (_disposed || !_userStreamActive || _connectionMode == BinanceConnectionMode.WsApiSignature)
+            {
+                return;
+            }
+
+            if (delay == Timeout.InfiniteTimeSpan)
+            {
+                _currentKeepAliveInterval = Timeout.InfiniteTimeSpan;
+                return;
+            }
+
+            var generation = _userStreamGeneration;
+            var armId = ++_keepAliveTimerArmId;
+            _currentKeepAliveInterval = delay;
+            _keepAliveDueAtMs = nowMs + (long)Math.Ceiling(delay.TotalMilliseconds);
+            _keepAliveTimer = new Timer(
+                _ => OnUserStreamTimerFired(generation, armId, isRestart: false),
+                null,
+                delay,
+                Timeout.InfiniteTimeSpan);
+        }
+
+        private void ArmReconnectTimerLocked(TimeSpan delay, long nowMs)
+        {
+            DisarmReconnectTimerLocked();
+            if (_disposed || !_userStreamActive)
+            {
+                return;
+            }
+
+            if (delay == Timeout.InfiniteTimeSpan)
+            {
+                _currentReconnectInterval = Timeout.InfiniteTimeSpan;
+                return;
+            }
+
+            var generation = _userStreamGeneration;
+            var armId = ++_reconnectTimerArmId;
+            _currentReconnectInterval = delay;
+            _reconnectDueAtMs = nowMs + (long)Math.Ceiling(delay.TotalMilliseconds);
+            _reconnectTimer = new Timer(
+                _ => OnUserStreamTimerFired(generation, armId, isRestart: true),
+                null,
+                delay,
+                Timeout.InfiniteTimeSpan);
+        }
+
+        private void DisarmKeepAliveTimerLocked()
+        {
+            _keepAliveTimerArmId++;
+            _keepAliveDueAtMs = null;
+            _currentKeepAliveInterval = null;
+            _keepAliveTimer.DisposeSafely();
+            _keepAliveTimer = null;
+        }
+
+        private void DisarmReconnectTimerLocked()
+        {
+            _reconnectTimerArmId++;
+            _reconnectDueAtMs = null;
+            _currentReconnectInterval = null;
+            _reconnectTimer.DisposeSafely();
+            _reconnectTimer = null;
         }
 
         private class ModulesReadLicenseRead : Api.RestResponse
