@@ -61,9 +61,26 @@ namespace QuantConnect.Brokerages.Binance
 
         private LiveNodePacket _job;
         private string _webSocketBaseUrl;
-        private Timer _keepAliveTimer;
-        private Timer _reconnectTimer;
         private Lazy<BinanceBaseRestApiClient> _apiClientLazy;
+
+        // A single connection to stream.binance.com is only valid for 24 hours; expect to be disconnected at the 24 hour mark
+        // Source: https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#general-wss-information
+        private static readonly TimeSpan UserStreamRestartInterval = TimeSpan.FromHours(23.5);
+        // User data streams will close after 60 minutes. It's recommended to send a ping about every 30 minutes.
+        // Source: https://github.com/binance-exchange/binance-official-api-docs/blob/master/user-data-stream.md#pingkeep-alive-a-listenkey
+        private static readonly TimeSpan ListenKeyKeepAliveInterval = TimeSpan.FromMinutes(30);
+        // A listen key that could not be kept alive is replaced 5 minutes before it expires
+        private static readonly TimeSpan ListenKeyRenewalInterval = TimeSpan.FromMinutes(55);
+        private static readonly TimeSpan MaximumUserStreamRetryDelay = TimeSpan.FromMinutes(1);
+
+        // Serializes every user data stream connect, restart, keep-alive and disconnect
+        private readonly object _userStreamLock = new();
+        private Timer _userStreamTimer;
+        private bool _userStreamActive;
+        private int _userStreamFailures;
+        private DateTime _userStreamRestartDueUtc;
+        private DateTime _listenKeyKeepAliveDueUtc;
+        private DateTime _listenKeyRenewalDueUtc;
 
         private BrokerageConcurrentMessageHandler<WebSocketMessage> _messageHandler;
         private Dictionary<TickType, DataQueueHandlerSubscriptionManager> SubscriptionManagers { get; set; }
@@ -196,8 +213,12 @@ namespace QuantConnect.Brokerages.Binance
             // WebSocket is  responsible for Binance UserData stream only
             // as a result we don't need to connect user data stream if BinanceBrokerage is used as DQH only
             // or until Algorithm is actually initialized
-            ListenKey = ApiClient.CreateListenKey();
-            Connect(ApiClient.SessionId);
+            lock (_userStreamLock)
+            {
+                ListenKey = ApiClient.CreateListenKey();
+                Connect(ApiClient.SessionId);
+                StartUserStreamMaintenance(DateTime.UtcNow);
+            }
         }
 
         /// <summary>
@@ -205,11 +226,16 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public override void Disconnect()
         {
-            if (WebSocket?.IsOpen != true)
-                return;
+            lock (_userStreamLock)
+            {
+                _userStreamActive = false;
+                _userStreamTimer?.Stop();
+            }
 
-            _reconnectTimer.Stop();
-            WebSocket.Close();
+            if (WebSocket?.IsOpen == true)
+            {
+                WebSocket.Close();
+            }
         }
 
         /// <summary>
@@ -607,8 +633,11 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         public override void Dispose()
         {
-            _keepAliveTimer.DisposeSafely();
-            _reconnectTimer.DisposeSafely();
+            lock (_userStreamLock)
+            {
+                _userStreamActive = false;
+            }
+            _userStreamTimer.DisposeSafely();
             if (_apiClientLazy?.IsValueCreated == true)
             {
                 ApiClient.DisposeSafely();
@@ -660,7 +689,7 @@ namespace QuantConnect.Brokerages.Binance
             ValidateSubscription();
 
             _webApiRateLimiter = GetRateLimiter(job?.DeploymentTarget ?? DeploymentTarget.LocalPlatform);
-            base.Initialize(orderWsUrl, new WebSocketClientWrapper(), httpClient: null, apiKey, apiSecret);
+            base.Initialize(orderWsUrl, CreateUserDataWebSocket(), httpClient: null, apiKey, apiSecret);
             _job = job;
             _algorithm = algorithm;
             _aggregator = aggregator;
@@ -698,43 +727,21 @@ namespace QuantConnect.Brokerages.Binance
                     // once we know the api endpoint we can subscribe to user data stream
                     if (_connectionMode != BinanceConnectionMode.WsApiSignature)
                     {
-                        if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
-                        {
-                            // https://developers.binance.com/docs/margin_trading/trade-data-stream#description
-                            _keepAliveTimer.Interval = 23.5 * 60 * 60 * 1000; // Margin account listen keys are valid for 24 hours, same as spot trading
-                        }
                         ListenKey = apiClient.CreateListenKey();
-                        _keepAliveTimer.Elapsed += (s, e) =>
-                        {
-                            apiClient.SessionKeepAlive();
-                            // Use for BinanceCrossMargin because it uses the same endpoint as spot trading but still requires a listen key for user data stream
-                            if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
-                            {
-                                // SessionKeepAlive() calls CreateListenKey() which produces a fresh token stored in apiClient.SessionId.
-                                // Sync ListenKey so that any subsequent WebSocket.Open sends the current valid token.
-                                ListenKey = apiClient.SessionId;
-                                WebSocket.Send(new Messages.SubscribeListenToken(apiClient.SessionId).ToJson());
-                            }
-                        };
                     }
 
                     Connect(apiClient.SessionId);
+                    StartUserStreamMaintenance(DateTime.UtcNow);
 
                     return apiClient;
                 });
             }
 
-            // User data streams will close after 60 minutes. It's recommended to send a ping about every 30 minutes.
-            // Source: https://github.com/binance-exchange/binance-official-api-docs/blob/master/user-data-stream.md#pingkeep-alive-a-listenkey
-            _keepAliveTimer = new Timer
-            {
-                // 30 minutes
-                Interval = 30 * 60 * 1000
-            };
+            _userStreamTimer = new Timer { AutoReset = false };
+            _userStreamTimer.Elapsed += (s, e) => RunUserStreamMaintenance(DateTime.UtcNow);
 
             WebSocket.Open += (s, e) =>
             {
-                _keepAliveTimer.Start();
                 if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
                 {
                     WebSocket.Send(new Messages.SubscribeListenToken(ListenKey).ToJson());
@@ -744,27 +751,97 @@ namespace QuantConnect.Brokerages.Binance
                     WebSocket.Send(new Messages.SubscribeSignature(ApiKey, ApiSecret).ToJson());
                 }
             };
-            WebSocket.Closed += (s, e) =>
-            {
-                ApiClient.StopSession();
-                _keepAliveTimer.Stop();
-            };
+            WebSocket.Closed += (s, e) => ApiClient.StopSession();
+        }
 
-            // A single connection to stream.binance.com is only valid for 24 hours; expect to be disconnected at the 24 hour mark
-            // Source: https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#general-wss-information
-            _reconnectTimer = new Timer
+        /// <summary>
+        /// Keeps the user data stream alive: restarts it every 23.5 hours with a new listen key and keeps the listen key alive every 30 minutes.
+        /// A failed step is retried with backoff and a listen key that could not be kept alive is replaced before it expires.
+        /// A failed restart is reported as a disconnect and its recovery as a reconnect.
+        /// </summary>
+        /// <param name="utcNow">The current UTC time</param>
+        /// <returns>The delay until the next run</returns>
+        internal TimeSpan RunUserStreamMaintenance(DateTime utcNow)
+        {
+            lock (_userStreamLock)
             {
-                // 23.5 hours
-                Interval = 23.5 * 60 * 60 * 1000
-            };
-            _reconnectTimer.Elapsed += (s, e) =>
-            {
-                Log.Trace("Daily websocket restart: disconnect");
-                Disconnect();
+                if (!_userStreamActive)
+                {
+                    return Timeout.InfiniteTimeSpan;
+                }
 
-                Log.Trace("Daily websocket restart: connect");
-                Connect();
-            };
+                var restart = utcNow >= _userStreamRestartDueUtc || utcNow >= _listenKeyRenewalDueUtc;
+                try
+                {
+                    if (restart)
+                    {
+                        Log.Trace("BinanceBrokerage.RunUserStreamMaintenance(): Restarting the user data stream");
+                        WebSocket.Close();
+                        ListenKey = ApiClient.CreateListenKey();
+                        Connect(ApiClient.SessionId);
+                        StartUserStreamMaintenance(utcNow);
+                    }
+                    else if (utcNow >= _listenKeyKeepAliveDueUtc)
+                    {
+                        if (!ApiClient.SessionKeepAlive())
+                        {
+                            throw new InvalidOperationException("The listen key keep-alive request failed.");
+                        }
+                        _listenKeyKeepAliveDueUtc = utcNow + ListenKeyKeepAliveInterval;
+                        _listenKeyRenewalDueUtc = utcNow + ListenKeyRenewalInterval;
+                    }
+                    _userStreamFailures = 0;
+                }
+                catch (Exception exception)
+                {
+                    _userStreamFailures++;
+                    Log.Error(exception, $"BinanceBrokerage.RunUserStreamMaintenance(): User data stream {(restart ? "restart" : "keep-alive")} failed {_userStreamFailures} time(s), retrying");
+
+                    if (restart)
+                    {
+                        OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Disconnect, -1, $"User data stream restart failed, retrying: {exception.Message}"));
+                    }
+                }
+
+                return ScheduleUserStreamMaintenance(utcNow);
+            }
+        }
+
+        /// <summary>
+        /// Starts the user data stream maintenance schedule after a successful connect and reports the recovery of a failed restart
+        /// </summary>
+        private void StartUserStreamMaintenance(DateTime utcNow)
+        {
+            lock (_userStreamLock)
+            {
+                // Only standard listen keys need keep-alives, cross margin tokens are replaced by the daily restart
+                var keepAlive = _connectionMode == BinanceConnectionMode.StandardListenKey;
+
+                _userStreamActive = true;
+                _userStreamFailures = 0;
+                _userStreamRestartDueUtc = utcNow + UserStreamRestartInterval;
+                _listenKeyKeepAliveDueUtc = keepAlive ? utcNow + ListenKeyKeepAliveInterval : DateTime.MaxValue;
+                _listenKeyRenewalDueUtc = keepAlive ? utcNow + ListenKeyRenewalInterval : DateTime.MaxValue;
+                ScheduleUserStreamMaintenance(utcNow);
+
+                // Lean only lets this through after a reported disconnect
+                OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Reconnect, -1, "User data stream connected."));
+            }
+        }
+
+        /// <summary>
+        /// Arms the maintenance timer for the next due step, or for a backoff retry after a failure
+        /// </summary>
+        private TimeSpan ScheduleUserStreamMaintenance(DateTime utcNow)
+        {
+            var delay = _userStreamFailures > 0
+                ? TimeSpan.FromSeconds(Math.Min(MaximumUserStreamRetryDelay.TotalSeconds, Math.Pow(2, _userStreamFailures - 1)))
+                : (_userStreamRestartDueUtc < _listenKeyKeepAliveDueUtc ? _userStreamRestartDueUtc : _listenKeyKeepAliveDueUtc) - utcNow;
+
+            _userStreamTimer.Stop();
+            _userStreamTimer.Interval = Math.Max(1, delay.TotalMilliseconds);
+            _userStreamTimer.Start();
+            return delay;
         }
 
         /// <summary>
@@ -785,6 +862,14 @@ namespace QuantConnect.Brokerages.Binance
             }
 
             return BinanceConnectionMode.StandardListenKey;
+        }
+
+        /// <summary>
+        /// Creates the user data stream WebSocket
+        /// </summary>
+        internal virtual IWebSocket CreateUserDataWebSocket()
+        {
+            return new WebSocketClientWrapper();
         }
 
         /// <summary>
@@ -936,8 +1021,6 @@ namespace QuantConnect.Brokerages.Binance
         private void Connect(string sessionId)
         {
             Log.Trace("BinanceBrokerage.Connect(): Connecting...");
-
-            _reconnectTimer.Start();
 
             var url = _connectionMode == BinanceConnectionMode.StandardListenKey
                 ? $"{_webSocketBaseUrl}/{sessionId}"
