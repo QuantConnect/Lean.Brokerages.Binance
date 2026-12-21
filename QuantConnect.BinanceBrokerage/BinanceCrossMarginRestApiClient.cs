@@ -88,16 +88,11 @@ namespace QuantConnect.Brokerages.Binance
         }
 
         /// <summary>
-        /// Closes the listen key, the v2 endpoint takes no listen key in the body
+        /// Does not close the listen key: the v2 key is shared by every deployment of the account,
+        /// closing it would stop their user data streams too. It expires 60 minutes after the last keep-alive
         /// </summary>
         public override void StopSession()
         {
-            var request = new RestRequest(UserDataStreamEndpoint, Method.DELETE);
-            request.AddHeader(KeyHeader, ApiKey);
-            if (ExecuteRestRequest(request).StatusCode == HttpStatusCode.OK)
-            {
-                SessionId = null;
-            }
         }
     }
 }

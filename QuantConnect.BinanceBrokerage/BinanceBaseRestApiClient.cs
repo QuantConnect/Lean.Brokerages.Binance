@@ -116,7 +116,7 @@ namespace QuantConnect.Brokerages.Binance
         /// <summary>
         /// Represents UserData Session listen key
         /// </summary>
-        public string SessionId { get; protected set; }
+        public string SessionId { get; private set; }
 
         /// <summary>
         /// Initializes a new instance of the <see cref="BinanceBaseRestApiClient"/> class.
