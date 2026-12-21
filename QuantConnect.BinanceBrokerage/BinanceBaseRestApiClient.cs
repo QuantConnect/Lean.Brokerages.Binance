@@ -748,8 +748,7 @@ namespace QuantConnect.Brokerages.Binance
             var content = JObject.Parse(response.Content);
             lock (_listenKeyLocker)
             {
-                // BinanceCrossMargin use 'token' instead of 'listenKey' for the session id
-                SessionId = content.Value<string>("listenKey") ?? content.Value<string>("token");
+                SessionId = content.Value<string>("listenKey");
             }
 
             if (string.IsNullOrEmpty(SessionId))
