@@ -37,7 +37,7 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         protected readonly object TickLocker = new object();
 
-        private void OnUserMessage(WebSocketMessage webSocketMessage)
+        internal void OnUserMessage(WebSocketMessage webSocketMessage)
         {
             var e = (WebSocketClientWrapper.TextMessage)webSocketMessage.Data;
 
@@ -61,6 +61,17 @@ namespace QuantConnect.Brokerages.Binance
                 var objData = obj;
                 if (TryGetExecution(objData, out var execution, out var action))
                 {
+                    if (execution.IsIsolated)
+                    {
+                        if (!_isolatedMarginOrderLogged)
+                        {
+                            _isolatedMarginOrderLogged = true;
+                            OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "IsolatedMarginOrder",
+                                "Orders of isolated margin accounts are ignored, only the Cross Margin account is supported"));
+                        }
+                        return;
+                    }
+
                     switch (action)
                     {
                         case ExecutionAction.Cancel:

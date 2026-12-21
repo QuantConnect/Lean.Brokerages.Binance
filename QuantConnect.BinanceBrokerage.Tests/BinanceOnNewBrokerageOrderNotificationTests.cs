@@ -399,6 +399,52 @@ namespace QuantConnect.Brokerages.Binance.Tests
             }
         }
 
+        private static IEnumerable<TestCaseData> MarginCanceledReportCases
+        {
+            get
+            {
+                yield return new TestCaseData(
+                    @"{""e"":""executionReport"",""E"":1797881454953,""s"":""ETHUSDT"",""c"":""1zDC0sDEYsm2gM7Q56j2qj"",""S"":""BUY"",""o"":""LIMIT"",""f"":""GTC"",""q"":""0.00350000"",""p"":""1450.00000000"",""P"":""0.00000000"",""F"":""0.00000000"",""g"":-1,""C"":""web_8bb716267dcd4542b7e9c535b456f92b"",""x"":""CANCELED"",""X"":""CANCELED"",""r"":""NONE"",""i"":52831475819,""l"":""0.00000000"",""z"":""0.00000000"",""L"":""0.00000000"",""n"":""0"",""N"":null,""T"":1797881454952,""t"":-1,""I"":111720606011,""w"":false,""m"":false,""O"":1797881416603,""Z"":""0.00000000"",""Y"":""0.00000000"",""Q"":""0.00000000"",""j"":0,""d"":0,""D"":0,""J"":0,""V"":""EXPIRE_MAKER"",""u"":0,""v"":0,""U"":0,""A"":""0.00000000"",""B"":""0.00000000"",""Cs"":"""",""pl"":""0.00000000"",""pL"":""0.00000000"",""pY"":""0.00000000"",""eR"":"""",""is"":true}",
+                    "52831475819",
+                    0,
+                    1
+                ).SetArgDisplayNames("IsolatedMargin_ETHUSDT_Canceled_Skipped");
+
+                yield return new TestCaseData(
+                    @"{""e"":""executionReport"",""E"":1797870841313,""s"":""BTCUSDT"",""c"":""2e5X0Ov4aYYTjOS3KPghoY"",""S"":""BUY"",""o"":""LIMIT"",""f"":""GTC"",""q"":""0.00015000"",""p"":""40638.62000000"",""P"":""0.00000000"",""F"":""0.00000000"",""g"":-1,""C"":""default_d1906e3c1471450885553598b45d"",""x"":""CANCELED"",""X"":""CANCELED"",""r"":""NONE"",""i"":70583990761,""l"":""0.00000000"",""z"":""0.00000000"",""L"":""0.00000000"",""n"":""0.00000000"",""N"":null,""T"":1797870841313,""t"":-1,""I"":149606322946,""w"":false,""m"":false,""O"":1797870720421,""Z"":""0.00000000"",""Y"":""0.00000000"",""Q"":""0.00000000"",""j"":0,""d"":0,""D"":0,""J"":220000,""V"":""EXPIRE_MAKER"",""u"":0,""v"":0,""U"":0,""A"":""0.00000000"",""B"":""0.00000000"",""Cs"":"""",""pl"":""0.00000000"",""pL"":""0.00000000"",""pY"":""0.00000000"",""eR"":"""",""is"":false}",
+                    "70583990761",
+                    1,
+                    0
+                ).SetArgDisplayNames("CrossMargin_BTCUSDT_Canceled_Applied");
+            }
+        }
+
+        [TestCaseSource(nameof(MarginCanceledReportCases))]
+        public void OnUserMessageWhenTrackedOrderIdIsCanceledSkipsOnlyIsolatedMargin(string report, string orderId, int expectedOrderEvents, int expectedWarnings)
+        {
+            // Arrange
+            using var brokerage = new TestableBinanceBrokerage();
+            brokerage.TrackBrokerageId(orderId, OrderStatus.Submitted);
+            var orderEvents = new List<OrderEvent>();
+            brokerage.OrdersStatusChanged += (_, events) => orderEvents.AddRange(events);
+            var warnings = new List<BrokerageMessageEvent>();
+            brokerage.Message += (_, message) =>
+            {
+                if (message.Type == BrokerageMessageType.Warning)
+                {
+                    warnings.Add(message);
+                }
+            };
+            var message = new WebSocketMessage(null, new WebSocketClientWrapper.TextMessage { Message = report });
+
+            // Act
+            brokerage.OnUserMessage(message);
+
+            // Assert
+            Assert.That(orderEvents, Has.Count.EqualTo(expectedOrderEvents));
+            Assert.That(warnings, Has.Count.EqualTo(expectedWarnings));
+        }
+
         /// <summary>
         /// Reads a Newline-Delimited JSON (NDJSON) file where each top-level JSON object is one
         /// WS event and returns them in order.  Blank lines between objects are ignored.

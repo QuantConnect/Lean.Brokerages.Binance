@@ -14,10 +14,12 @@
 */
 
 using System.Collections.Generic;
+using System.Net;
 using Newtonsoft.Json;
 using QuantConnect.Brokerages.Binance.Converters;
 using QuantConnect.Securities;
 using QuantConnect.Util;
+using RestSharp;
 using Order = QuantConnect.Orders.Order;
 
 namespace QuantConnect.Brokerages.Binance
@@ -47,7 +49,7 @@ namespace QuantConnect.Brokerages.Binance
         /// <summary>
         /// The user data stream endpoint
         /// </summary>
-        protected override string UserDataStreamEndpoint => $"{WsPrefix}/userListenToken";
+        protected override string UserDataStreamEndpoint => "/sapi/v2/margin/listen-key";
 
         /// <summary>
         /// Creates a new instance
@@ -75,16 +77,22 @@ namespace QuantConnect.Brokerages.Binance
             return body;
         }
 
+        /// <summary>
+        /// Extends the listen key validity, the v2 endpoint takes no listen key in the body
+        /// </summary>
         public override bool SessionKeepAlive()
         {
-            // Not used for global (cash/margin) spot
-            _ = CreateListenKey();
-            return true;
+            var request = new RestRequest(UserDataStreamEndpoint, Method.PUT);
+            request.AddHeader(KeyHeader, ApiKey);
+            return ExecuteRestRequest(request).StatusCode == HttpStatusCode.OK;
         }
 
+        /// <summary>
+        /// Does not close the listen key: the v2 key is shared by every deployment of the account,
+        /// closing it would stop their user data streams too. It expires 60 minutes after the last keep-alive
+        /// </summary>
         public override void StopSession()
         {
-            // Not used for global (cash/margin) spot
         }
     }
 }

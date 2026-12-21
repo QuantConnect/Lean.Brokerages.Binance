@@ -68,8 +68,9 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.True(brokerage.IsConnected);
         }
 
-        [Test]
-        public void ConnectToUserDataStreamIfAlgorithmNotNullAndApiIsCreated()
+        [TestCase(AccountType.Cash)]
+        [TestCase(AccountType.Margin, Explicit = true, Reason = "Needs Binance production keys with Cross Margin enabled, there is no Margin testnet")]
+        public void ConnectToUserDataStreamIfAlgorithmNotNullAndApiIsCreated(AccountType accountType)
         {
             var securities = new SecurityManager(new TimeKeeper(DateTime.UtcNow, TimeZones.NewYork));
             var algorithmSettings = new AlgorithmSettings();
@@ -78,7 +79,7 @@ namespace QuantConnect.Brokerages.Binance.Tests
 
             var algorithm = new Mock<IAlgorithm>();
             algorithm.Setup(a => a.Transactions).Returns(transactions);
-            algorithm.Setup(a => a.BrokerageModel).Returns(new BinanceBrokerageModel());
+            algorithm.Setup(a => a.BrokerageModel).Returns(new BinanceBrokerageModel(accountType));
             algorithm.Setup(a => a.Portfolio).Returns(new SecurityPortfolioManager(securities, transactions, algorithmSettings));
 
             using var brokerage = CreateBrokerage(algorithm.Object);
