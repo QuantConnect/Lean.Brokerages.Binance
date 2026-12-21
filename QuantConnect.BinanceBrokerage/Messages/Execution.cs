@@ -117,6 +117,12 @@ namespace QuantConnect.Brokerages.Binance.Messages
         public long OrderCreationTime { get; set; }
 
         /// <summary>
+        /// True for an isolated margin account event on the Margin User Data Stream v2, field <c>"is"</c>
+        /// </summary>
+        [JsonProperty("is")]
+        public bool IsIsolated { get; set; }
+
+        /// <summary>
         /// Expiry reason reported by Binance (Futures <c>ORDER_TRADE_UPDATE</c> only, field <c>"er"</c>).
         /// <see cref="FuturesExpiredReason.None"/> (0) means no error; for <c>x:EXPIRED</c> events on
         /// STOP / STOP_MARKET orders it indicates the stop trigger was consumed normally and a child

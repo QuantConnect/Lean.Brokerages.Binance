@@ -89,6 +89,7 @@ namespace QuantConnect.Brokerages.Binance
         private bool _unsupportedResolutionHistoryLogged;
         private bool _unsupportedTickTypeHistoryLogged;
         private bool _invalidTimeRangeHistoryLogged;
+        private bool _isolatedMarginOrderLogged;
 
         private const int MaximumSymbolsPerConnection = 512;
 
