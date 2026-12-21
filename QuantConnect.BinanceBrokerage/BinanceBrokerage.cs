@@ -93,6 +93,11 @@ namespace QuantConnect.Brokerages.Binance
         private const int MaximumSymbolsPerConnection = 512;
 
         /// <summary>
+        /// The Cross Margin user data stream base url, the listen key is appended to it
+        /// </summary>
+        private const string CrossMarginUserDataStreamUrl = "wss://fstream.binance.com/private/ws";
+
+        /// <summary>
         /// Identifies how the user data WebSocket stream is authenticated and maintained.
         /// </summary>
         private BinanceConnectionMode _connectionMode;
@@ -727,6 +732,10 @@ namespace QuantConnect.Brokerages.Binance
                     // once we know the api endpoint we can subscribe to user data stream
                     if (_connectionMode != BinanceConnectionMode.WsApiSignature)
                     {
+                        if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
+                        {
+                            _webSocketBaseUrl = CrossMarginUserDataStreamUrl;
+                        }
                         ListenKey = apiClient.CreateListenKey();
                     }
 
@@ -742,11 +751,7 @@ namespace QuantConnect.Brokerages.Binance
 
             WebSocket.Open += (s, e) =>
             {
-                if (_connectionMode == BinanceConnectionMode.CrossMarginToken)
-                {
-                    WebSocket.Send(new Messages.SubscribeListenToken(ListenKey).ToJson());
-                }
-                else if (_connectionMode == BinanceConnectionMode.WsApiSignature)
+                if (_connectionMode == BinanceConnectionMode.WsApiSignature)
                 {
                     WebSocket.Send(new Messages.SubscribeSignature(ApiKey, ApiSecret).ToJson());
                 }
@@ -814,8 +819,8 @@ namespace QuantConnect.Brokerages.Binance
         {
             lock (_userStreamLock)
             {
-                // Only standard listen keys need keep-alives, cross margin tokens are replaced by the daily restart
-                var keepAlive = _connectionMode == BinanceConnectionMode.StandardListenKey;
+                // Every listen key needs keep-alives, WS API signature streams are only replaced by the daily restart
+                var keepAlive = _connectionMode != BinanceConnectionMode.WsApiSignature;
 
                 _userStreamActive = true;
                 _userStreamFailures = 0;
@@ -1022,9 +1027,9 @@ namespace QuantConnect.Brokerages.Binance
         {
             Log.Trace("BinanceBrokerage.Connect(): Connecting...");
 
-            var url = _connectionMode == BinanceConnectionMode.StandardListenKey
-                ? $"{_webSocketBaseUrl}/{sessionId}"
-                : _webSocketBaseUrl;
+            var url = _connectionMode == BinanceConnectionMode.WsApiSignature
+                ? _webSocketBaseUrl
+                : $"{_webSocketBaseUrl}/{sessionId}";
             WebSocket.Initialize(url);
 
             ConnectSync();

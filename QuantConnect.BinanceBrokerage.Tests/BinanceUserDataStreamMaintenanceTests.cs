@@ -73,11 +73,12 @@ namespace QuantConnect.Brokerages.Binance.Tests
             Assert.IsEmpty(messages);
         }
 
-        [Test]
-        public void KeepAlivePostponesTheListenKeyReplacement()
+        [TestCase(DataWebSocketUrl, AccountType.Cash)]
+        [TestCase(OrderWebSocketUrl, AccountType.Margin)]
+        public void KeepAlivePostponesTheListenKeyReplacement(string orderWebSocketUrl, AccountType accountType)
         {
             var start = DateTime.UtcNow;
-            using var brokerage = CreateConnectedBrokerage(DataWebSocketUrl, AccountType.Cash, out var webSocket, out var apiClient, out _);
+            using var brokerage = CreateConnectedBrokerage(orderWebSocketUrl, accountType, out var webSocket, out var apiClient, out _);
 
             Assert.AreEqual(TimeSpan.FromMinutes(30), brokerage.RunUserStreamMaintenance(start + TimeSpan.FromMinutes(31)));
             brokerage.RunUserStreamMaintenance(start + TimeSpan.FromMinutes(56));
@@ -88,7 +89,6 @@ namespace QuantConnect.Brokerages.Binance.Tests
         }
 
         [TestCase(AccountType.Cash)]
-        [TestCase(AccountType.Margin)]
         public void StreamsWithoutListenKeyKeepAliveOnlyRestartDaily(AccountType accountType)
         {
             var start = DateTime.UtcNow;

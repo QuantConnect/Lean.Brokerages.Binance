@@ -47,7 +47,7 @@ namespace QuantConnect.Brokerages.Binance
         /// <summary>
         /// The user data stream endpoint
         /// </summary>
-        protected override string UserDataStreamEndpoint => $"{WsPrefix}/userListenToken";
+        protected override string UserDataStreamEndpoint => "/sapi/v2/margin/listen-key";
 
         /// <summary>
         /// Creates a new instance
@@ -73,18 +73,6 @@ namespace QuantConnect.Brokerages.Binance
             body["sideEffectType"] = "MARGIN_BUY";
 
             return body;
-        }
-
-        public override bool SessionKeepAlive()
-        {
-            // Not used for global (cash/margin) spot
-            _ = CreateListenKey();
-            return true;
-        }
-
-        public override void StopSession()
-        {
-            // Not used for global (cash/margin) spot
         }
     }
 }
