@@ -14,10 +14,12 @@
 */
 
 using System.Collections.Generic;
+using System.Net;
 using Newtonsoft.Json;
 using QuantConnect.Brokerages.Binance.Converters;
 using QuantConnect.Securities;
 using QuantConnect.Util;
+using RestSharp;
 using Order = QuantConnect.Orders.Order;
 
 namespace QuantConnect.Brokerages.Binance
@@ -73,6 +75,29 @@ namespace QuantConnect.Brokerages.Binance
             body["sideEffectType"] = "MARGIN_BUY";
 
             return body;
+        }
+
+        /// <summary>
+        /// Extends the listen key validity, the v2 endpoint takes no listen key in the body
+        /// </summary>
+        public override bool SessionKeepAlive()
+        {
+            var request = new RestRequest(UserDataStreamEndpoint, Method.PUT);
+            request.AddHeader(KeyHeader, ApiKey);
+            return ExecuteRestRequest(request).StatusCode == HttpStatusCode.OK;
+        }
+
+        /// <summary>
+        /// Closes the listen key, the v2 endpoint takes no listen key in the body
+        /// </summary>
+        public override void StopSession()
+        {
+            var request = new RestRequest(UserDataStreamEndpoint, Method.DELETE);
+            request.AddHeader(KeyHeader, ApiKey);
+            if (ExecuteRestRequest(request).StatusCode == HttpStatusCode.OK)
+            {
+                SessionId = null;
+            }
         }
     }
 }
