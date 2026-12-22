@@ -921,7 +921,7 @@ namespace QuantConnect.Brokerages.Binance
         /// </summary>
         /// <param name="newOrder">The brokerage order submit result</param>
         /// <param name="order">The lean order</param>
-        private void OnOrderSubmit(Messages.NewOrder newOrder, Order order)
+        internal void OnOrderSubmit(Messages.NewOrder newOrder, Order order)
         {
             try
             {
@@ -929,10 +929,15 @@ namespace QuantConnect.Brokerages.Binance
                     this,
                     new BinanceOrderSubmitEventArgs(newOrder.Id, order));
 
+                // Cross Margin can send the order time in microseconds, 16 digits, out of DateTime's range as milliseconds
+                var submitTime = newOrder.Time is >= 1_000_000_000_000_000 and < 10_000_000_000_000_000
+                    ? DateTime.UnixEpoch.AddTicks(newOrder.Time * TimeSpan.TicksPerMicrosecond)
+                    : Time.UnixMillisecondTimeStampToDateTime(newOrder.Time);
+
                 // Generate submitted event
                 OnOrderEvent(new OrderEvent(
                     order,
-                    Time.UnixMillisecondTimeStampToDateTime(newOrder.Time),
+                    submitTime,
                     OrderFee.Zero,
                     "Binance Order Event")
                 { Status = OrderStatus.Submitted }
